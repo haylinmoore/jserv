@@ -1,0 +1,12 @@
+[package]
+name = "ops"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ops"
+path = "lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+deno_core.workspace = true

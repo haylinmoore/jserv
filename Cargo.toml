@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = [
+    "pkg/runtime",
+    "bin/cli"
+, "pkg/ops"]
+
+[workspace.dependencies]
+deno_core = "0.307.0"
+anyhow = "1.0.89"
