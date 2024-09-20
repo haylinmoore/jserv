@@ -1,5 +1,6 @@
 ## Usage
 ```bash
+npm install rollup --save-dev
 cd gleam
 make # Build the gleam side
 cd ..
