@@ -1,4 +1,4 @@
-all: runner serve_example
+all: runner serve_example serve_proxy
 
 runner:
 	gleam build
@@ -8,3 +8,7 @@ runner:
 serve_example:
 	gleam build
 	rollup build/dev/javascript/gleamrunner/serve_example.mjs --file serve_example.bundle.js --format es
+
+serve_proxy:
+	gleam build
+	rollup build/dev/javascript/gleamrunner/serve_proxy.mjs --file serve_proxy.bundle.js --format es

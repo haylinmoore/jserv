@@ -369,6 +369,7 @@ dependencies = [
  "anyhow",
  "runtime",
  "tokio",
+ "types",
 ]
 
 [[package]]
@@ -1218,6 +1219,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-simple"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "runtime",
+ "tokio",
+ "types",
+]
+
+[[package]]
 name = "httparse"
 version = "1.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1607,6 +1621,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "deno_core",
+ "types",
 ]
 
 [[package]]
@@ -1986,6 +2001,7 @@ dependencies = [
  "deno_web",
  "deno_webidl",
  "ops",
+ "types",
  "url",
 ]
 
@@ -2653,6 +2669,13 @@ name = "typenum"
 version = "1.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42ff0bf0c66b8238c6f3b578df37d0b7848e55df8577b3f74f92a69acceeb825"
+
+[[package]]
+name = "types"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+]
 
 [[package]]
 name = "unic-char-property"

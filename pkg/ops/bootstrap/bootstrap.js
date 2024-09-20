@@ -487,3 +487,8 @@ Object.defineProperty(globalThis, "structuredClone", {
 });
 
 // end deno_web
+
+Deno.stdout = {}
+Deno.stdout.writeSync = function (data) {
+  globalThis.console.log(new TextDecoder().decode(data));
+}

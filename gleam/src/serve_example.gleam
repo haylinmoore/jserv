@@ -8,17 +8,10 @@ import gleam/string
 pub fn serve(
   request: Request(BitArray),
 ) -> promise.Promise(Result(Response(BitArray), FetchError)) {
-  let path = string.concat(["https://example.com", request.path])
-  let assert Ok(req) = request.to(path)
-
-  // Send the HTTP request to the server
-  use resp <- promise.try_await(fetch.send(req))
-  use resp <- promise.try_await(fetch.read_text_body(resp))
-
-  let body = bit_array.from_string(resp.body)
+  let body = bit_array.from_string(string.concat(["Hello from ", request.path]))
 
   promise.resolve(Ok(
-    response.new(resp.status)
+    response.new(200)
     |> response.prepend_header("made-with", "Gleam")
     |> response.set_body(body),
   ))

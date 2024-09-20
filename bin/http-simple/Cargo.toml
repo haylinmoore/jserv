@@ -1,0 +1,13 @@
+[package]
+name = "http-simple"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+runtime = { path = "../../pkg/runtime" }
+types = { path = "../../pkg/types" }
+anyhow.workspace = true
+tokio = { workspace = true, features = ["full"] }
+hyper = { version = "1", features = ["full"] }
+http-body-util = "0.1"
+hyper-util = { version = "0.1", features = ["full"] }

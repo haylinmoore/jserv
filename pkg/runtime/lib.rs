@@ -1,7 +1,7 @@
 use anyhow::Error as AnyError;
 use std::{path::Path, sync::Arc};
 use url::Url;
-
+use types;
 use deno_console;
 use deno_core::{ascii_str_include, JsRuntime, RuntimeOptions};
 use deno_crypto;
@@ -72,7 +72,10 @@ async fn load_and_run_module(
     Ok(())
 }
 
-pub async fn run(user_script: String) -> Result<(), AnyError> {
+pub async fn run(
+    req: types::Request,
+    user_script: String
+) -> Result<types::Response, AnyError> {
     let fetch_options = deno_fetch::Options {
         ..Default::default()
     };
@@ -98,7 +101,8 @@ pub async fn run(user_script: String) -> Result<(), AnyError> {
     });
 
     runtime.op_state().borrow_mut().put(Permissions {});
-
+    runtime.op_state().borrow_mut().put(req);
+    
     // Load and run the user.js module
     load_and_run_module(&mut runtime, "ttoef:/user.js", user_script).await?;
 
@@ -113,5 +117,12 @@ pub async fn run(user_script: String) -> Result<(), AnyError> {
         return Err(AnyError::from(e));
     }
 
-    Ok(())
+    // Get the response from the runtime state
+    let resp = runtime.op_state().borrow_mut().try_take::<types::Response>();
+
+    if resp.is_none() {
+        return Err(AnyError::msg("No response found in runtime state"));
+    }
+
+    Ok(resp.unwrap())
 }

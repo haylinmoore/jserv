@@ -10,3 +10,4 @@ path = "lib.rs"
 [dependencies]
 anyhow.workspace = true
 deno_core.workspace = true
+types = { path = "../types" }

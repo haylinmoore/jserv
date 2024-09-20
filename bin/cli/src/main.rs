@@ -28,9 +28,13 @@ fn main() -> Result<(), AnyError> {
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
 
     // Run the async block within the runtime
+    let req = types::Request::default();
+
     rt.block_on(async {
-        match runtime::run(script_content).await {
-            Ok(_) => println!("Execution finished successfully!"),
+        match runtime::run(req, script_content).await {
+            Ok(resp) => {
+                println!("Response: {:?}", resp);
+            },
             Err(e) => {
                 eprintln!("Error during script execution: {}", e);
                 std::process::exit(1);
