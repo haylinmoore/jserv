@@ -3,7 +3,7 @@ use std::{path::Path, sync::Arc};
 use url::Url;
 
 use deno_console;
-use deno_core::{JsRuntime, RuntimeOptions};
+use deno_core::{ascii_str_include, JsRuntime, RuntimeOptions};
 use deno_crypto;
 use deno_fetch;
 use deno_net;
@@ -100,17 +100,13 @@ pub async fn run(user_script: String) -> Result<(), AnyError> {
     runtime.op_state().borrow_mut().put(Permissions {});
 
     // Load and run the user.js module
-    load_and_run_module(&mut runtime, "http://workers.work/user.js", user_script).await?;
+    load_and_run_module(&mut runtime, "ttoef:/user.js", user_script).await?;
 
     // Main module that imports and runs the user.js main function
-    let main_script = "
-        import { main } from 'http://workers.work/user.js';
-        main();
-    "
-    .to_string();
+    let main_script = ascii_str_include!("../../gleam/runner.bundle.js");
 
     // Load and run the main module
-    load_and_run_module(&mut runtime, "http://workers.work/main.js", main_script).await?;
+    load_and_run_module(&mut runtime, "ttoef:/main.js", main_script.to_string()).await?;
 
     // Run the event loop
     if let Err(e) = runtime.run_event_loop(Default::default()).await {
