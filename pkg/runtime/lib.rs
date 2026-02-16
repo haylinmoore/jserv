@@ -1,4 +1,5 @@
 use anyhow::Error as AnyError;
+use std::sync::Mutex;
 use std::{path::Path, sync::Arc};
 use url::Url;
 use types;
@@ -11,7 +12,9 @@ use deno_url;
 use deno_web;
 use deno_webidl;
 use ops;
-use tokio::sync::oneshot;
+use ops::streaming::{DispatchedRequest, RequestReceiver, StreamingResponse};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::LocalSet;
 
 pub struct Permissions;
 
@@ -69,10 +72,63 @@ async fn load_side_module(
     Ok(())
 }
 
-pub async fn run(
-    req: types::Request,
+/// Handle to a running JS isolate. Clone + Send — usable from any thread.
+#[derive(Clone)]
+pub struct RuntimeHandle {
+    request_tx: mpsc::Sender<DispatchedRequest>,
+    thread_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+impl RuntimeHandle {
+    /// Dispatch a request and get back a streaming response.
+    pub async fn dispatch(&self, req: types::Request) -> Result<StreamingResponse, AnyError> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.request_tx.send(DispatchedRequest { request: req, response_tx }).await
+            .map_err(|_| anyhow::anyhow!("Runtime channel closed"))?;
+        response_rx.await
+            .map_err(|_| anyhow::anyhow!("Response channel closed"))
+    }
+
+    /// Shut down the runtime and wait for the JS thread to finish.
+    /// Drops the request sender (closing the channel) and joins the thread.
+    pub fn join(self) {
+        drop(self.request_tx);
+        if let Ok(mut guard) = self.thread_handle.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Start a long-lived JS runtime on a dedicated thread.
+pub fn create(user_script: String, request_buffer: usize) -> Result<RuntimeHandle, AnyError> {
+    let (request_tx, request_rx) = mpsc::channel(request_buffer);
+
+    let join_handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            if let Err(e) = run_isolate(user_script, request_rx).await {
+                eprintln!("Runtime error: {}", e);
+            }
+        }));
+    });
+
+    Ok(RuntimeHandle {
+        request_tx,
+        thread_handle: Arc::new(Mutex::new(Some(join_handle))),
+    })
+}
+
+/// Internal: run the JS isolate with the given request receiver.
+async fn run_isolate(
     user_script: String,
-    response_tx: oneshot::Sender<ops::streaming::StreamingResponse>,
+    request_rx: mpsc::Receiver<DispatchedRequest>,
 ) -> Result<(), AnyError> {
     let fetch_options = deno_fetch::Options {
         ..Default::default()
@@ -99,8 +155,7 @@ pub async fn run(
     });
 
     runtime.op_state().borrow_mut().put(Permissions {});
-    runtime.op_state().borrow_mut().put(req);
-    runtime.op_state().borrow_mut().put(ops::streaming::ResponseHeadSender(response_tx));
+    runtime.op_state().borrow_mut().put(RequestReceiver(request_rx));
 
     // Load the user module (defines serve(), no TLA with custom async ops)
     load_side_module(&mut runtime, "ttoef:/user.js", user_script).await?;
@@ -123,4 +178,27 @@ pub async fn run(
     eval_future.await?;
 
     Ok(())
+}
+
+/// Backward-compatible single-request runner.
+/// Creates a temporary channel, sends one request, and runs the isolate.
+pub async fn run(
+    req: types::Request,
+    user_script: String,
+    response_tx: oneshot::Sender<StreamingResponse>,
+) -> Result<(), AnyError> {
+    let (request_tx, request_rx) = mpsc::channel(1);
+
+    // Send the single request through the channel
+    request_tx.send(DispatchedRequest {
+        request: req,
+        response_tx,
+    }).await
+        .map_err(|_| anyhow::anyhow!("Failed to send request"))?;
+
+    // Drop sender so channel closes after one request
+    drop(request_tx);
+
+    // Run the isolate directly (caller provides the LocalSet)
+    run_isolate(user_script, request_rx).await
 }

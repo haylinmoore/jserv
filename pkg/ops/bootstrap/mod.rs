@@ -8,15 +8,55 @@ use deno_core::v8;
 use serde::Deserialize;
 use types;
 
-use crate::streaming::{BodyStreamResource, ResponseHeadSender, StreamingResponse};
+use crate::streaming::{BodyStreamResource, RequestReceiver, RequestResource, StreamingResponse};
+
+#[op2(async)]
+#[smi]
+pub async fn op_recv_request(
+    state: Rc<RefCell<OpState>>,
+) -> Result<u32, deno_core::error::AnyError> {
+    // Take the receiver out of OpState to avoid holding borrow across await
+    let mut receiver = {
+        let mut state = state.borrow_mut();
+        state.try_take::<RequestReceiver>()
+            .ok_or_else(|| deno_core::error::generic_error("RequestReceiver missing from OpState"))?
+    };
+
+    // Await next request from the channel
+    let dispatched = receiver.0.recv().await;
+
+    // Put receiver back regardless of result
+    {
+        let mut state = state.borrow_mut();
+        state.put(receiver);
+    }
+
+    let dispatched = dispatched
+        .ok_or_else(|| deno_core::error::generic_error("Request channel closed"))?;
+
+    // Wrap request + response_tx in a RequestResource, add to resource table
+    let resource = RequestResource {
+        request: RefCell::new(Some(dispatched.request)),
+        response_tx: RefCell::new(Some(dispatched.response_tx)),
+    };
+
+    let rid = {
+        let mut state = state.borrow_mut();
+        state.resource_table.add(resource)
+    };
+
+    Ok(rid)
+}
 
 #[op2]
 pub fn op_get_request<'s>(
     scope: &mut v8::HandleScope<'s>,
     state: &mut OpState,
+    #[smi] rid: u32,
 ) -> v8::Local<'s, v8::Object> {
-
-    let req = state.try_take::<types::Request>();
+    let resource = state.resource_table.get::<RequestResource>(rid)
+        .expect("RequestResource not found for rid");
+    let req = resource.request.borrow_mut().take();
 
     if req.is_none() {
         return v8::Object::new(scope).into();
@@ -49,6 +89,7 @@ pub struct StartResponseArgs {
 #[smi]
 pub fn op_start_response(
     state: &mut OpState,
+    #[smi] req_rid: u32,
     #[serde] args: StartResponseArgs,
 ) -> u32 {
     let headers: Vec<(String, String)> = args.headers.into_iter().collect();
@@ -61,14 +102,24 @@ pub fn op_start_response(
         body: body_rx,
     };
 
+    // Get RequestResource and take the response_tx
+    let resource = state.resource_table.get::<RequestResource>(req_rid)
+        .expect("RequestResource not found for rid");
+    let response_tx = resource.response_tx.borrow_mut().take()
+        .expect("response_tx already taken from RequestResource");
+
     // Send head + body receiver via the oneshot
-    let sender = state.try_take::<ResponseHeadSender>()
-        .expect("ResponseHeadSender missing from OpState");
-    let _ = sender.0.send(streaming_resp);
+    let _ = response_tx.send(streaming_resp);
+
+    // Drop the Rc before removing from table
+    drop(resource);
+
+    // Remove the RequestResource from resource table (it's consumed)
+    let _ = state.resource_table.take_any(req_rid);
 
     // Register the body sender as a resource so JS can reference it by rid
-    let resource = BodyStreamResource { sender: body_tx };
-    state.resource_table.add(resource)
+    let body_resource = BodyStreamResource { sender: body_tx };
+    state.resource_table.add(body_resource)
 }
 
 #[op2(async)]
@@ -131,7 +182,7 @@ fn set_obj_property_string<'s>(
 
 extension!(
     bootstrap,
-    ops = [op_get_request, op_start_response, op_send_body_chunk, op_finish_body],
+    ops = [op_recv_request, op_get_request, op_start_response, op_send_body_chunk, op_finish_body],
     esm_entry_point = "ext:bootstrap/bootstrap/bootstrap.js",
     esm = ["bootstrap/bootstrap.js"],
 );

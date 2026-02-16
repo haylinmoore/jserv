@@ -1229,7 +1229,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "ops",
  "runtime",
  "tokio",
  "types",

@@ -6,7 +6,6 @@ edition = "2021"
 [dependencies]
 runtime = { path = "../../pkg/runtime" }
 types = { path = "../../pkg/types" }
-ops = { path = "../../pkg/ops" }
 anyhow.workspace = true
 tokio = { workspace = true, features = ["full"] }
 hyper = { version = "1", features = ["full"] }
