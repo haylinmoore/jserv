@@ -13,4 +13,8 @@ host = "count.localhost"
 script = "count.js"
 
 [[routes]]
+host = "sleep.localhost"
+script = "sleep.js"
+
+[[routes]]
 script = "hello.js"
