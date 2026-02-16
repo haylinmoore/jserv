@@ -1,0 +1,18 @@
+[formatter.rust]
+command = "rustfmt"
+options = ["--edition", "2021"]
+includes = ["*.rs"]
+
+[formatter.js]
+command = "prettier"
+options = ["--write"]
+includes = ["*.js"]
+
+[formatter.toml]
+command = "taplo"
+options = ["format"]
+includes = ["*.toml"]
+
+[formatter.nix]
+command = "nixfmt"
+includes = ["*.nix"]

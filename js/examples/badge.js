@@ -33,7 +33,8 @@ export async function serve(request) {
     const pixels = getPixels();
     const idx = y * W + x;
     const cur = pixels[idx] === "1";
-    const updated = pixels.substring(0, idx) + (cur ? "0" : "1") + pixels.substring(idx + 1);
+    const updated =
+      pixels.substring(0, idx) + (cur ? "0" : "1") + pixels.substring(idx + 1);
     db.set(KEY, updated);
     return new Response(JSON.stringify({ on: !cur }), {
       headers: { "Content-Type": "application/json" },

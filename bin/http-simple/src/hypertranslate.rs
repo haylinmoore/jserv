@@ -9,9 +9,7 @@ use hyper::Request;
 use tokio::sync::mpsc;
 use types;
 
-pub fn translate_hyper_request(
-    req: Request<hyper::body::Incoming>,
-) -> types::Request {
+pub fn translate_hyper_request(req: Request<hyper::body::Incoming>) -> types::Request {
     let (parts, incoming) = req.into_parts();
 
     let mut headers = Vec::new();
@@ -22,19 +20,22 @@ pub fn translate_hyper_request(
         ));
     }
 
-    let path = parts.uri.path_and_query()
+    let path = parts
+        .uri
+        .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| parts.uri.path().to_string());
-    let host = parts.headers
+    let host = parts
+        .headers
         .get("host")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string())
-        .or_else(|| parts.uri.host().map(|h| {
-            match parts.uri.port() {
+        .or_else(|| {
+            parts.uri.host().map(|h| match parts.uri.port() {
                 Some(port) => format!("{}:{}", h, port),
                 None => h.to_string(),
-            }
-        }))
+            })
+        })
         .unwrap_or_else(|| "localhost".to_string());
     let method = parts.method.to_string();
 

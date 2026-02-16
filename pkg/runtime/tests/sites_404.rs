@@ -16,26 +16,29 @@ fn write_script(dir: &std::path::Path, name: &str, content: &str) -> String {
 async fn no_match_returns_404() {
     let dir = tempfile::tempdir().unwrap();
 
-    let script_path = write_script(dir.path(), "specific.js",
-        "export function serve(request) { return new Response('specific', { status: 200 }); }"
+    let script_path = write_script(
+        dir.path(),
+        "specific.js",
+        "export function serve(request) { return new Response('specific', { status: 200 }); }",
     );
 
-    let routes = vec![
-        runtime::RouteConfig {
-            host: Some("specific.com".into()),
-            path: None,
-            script_path,
-        },
-    ];
+    let routes = vec![runtime::RouteConfig {
+        host: Some("specific.com".into()),
+        path: None,
+        script_path,
+    }];
 
     let (handle, _reload_tx) = runtime::create_with_config(routes, HashMap::new(), 32).unwrap();
 
     // Matched host works
-    let streaming = handle.dispatch(Request {
-        host: "specific.com".into(),
-        path: "/".into(),
-        ..Default::default()
-    }).await.unwrap();
+    let streaming = handle
+        .dispatch(Request {
+            host: "specific.com".into(),
+            path: "/".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     let status = streaming.head.status;
     let mut body = Vec::new();
     let mut body_rx = streaming.body;
@@ -46,11 +49,14 @@ async fn no_match_returns_404() {
     assert_eq!(String::from_utf8(body).unwrap(), "specific");
 
     // Unmatched host -> 404
-    let streaming = handle.dispatch(Request {
-        host: "unknown.com".into(),
-        path: "/".into(),
-        ..Default::default()
-    }).await.unwrap();
+    let streaming = handle
+        .dispatch(Request {
+            host: "unknown.com".into(),
+            path: "/".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     let status = streaming.head.status;
     let mut body = Vec::new();
     let mut body_rx = streaming.body;

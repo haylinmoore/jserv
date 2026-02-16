@@ -1,4 +1,6 @@
-{ pkgs ? import <nixpkgs> {}}:
+{
+  pkgs ? import <nixpkgs> { },
+}:
 
 pkgs.mkShell {
   buildInputs = with pkgs; [
@@ -8,6 +10,10 @@ pkgs.mkShell {
     rust-analyzer
     clippy
     gnumake
+    treefmt
+    nodePackages.prettier
+    taplo
+    nixfmt
   ];
 
   RUST_BACKTRACE = 1;

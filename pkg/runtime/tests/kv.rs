@@ -26,7 +26,10 @@ async fn dispatch_and_body(handle: &runtime::RuntimeHandle, req: Request) -> (u3
 async fn kv_operations() {
     let dir = tempfile::tempdir().unwrap();
 
-    let script_path = write_script(dir.path(), "app.js", r#"
+    let script_path = write_script(
+        dir.path(),
+        "app.js",
+        r#"
 export function serve(request) {
     const url = new URL(request.url);
     const db = kv("test");
@@ -93,17 +96,16 @@ export function serve(request) {
 
     return new Response("unknown action", { status: 404 });
 }
-"#);
+"#,
+    );
 
     let db_path = dir.path().join("test.redb").to_string_lossy().into_owned();
 
-    let routes = vec![
-        runtime::RouteConfig {
-            host: None,
-            path: None,
-            script_path,
-        },
-    ];
+    let routes = vec![runtime::RouteConfig {
+        host: None,
+        path: None,
+        script_path,
+    }];
 
     let mut namespaces = HashMap::new();
     namespaces.insert("test".to_string(), db_path);

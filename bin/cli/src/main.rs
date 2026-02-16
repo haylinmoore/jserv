@@ -31,13 +31,12 @@ fn main() -> Result<(), AnyError> {
         let (tx, rx) = oneshot::channel();
         let local = LocalSet::new();
 
-        let run_handle = local.spawn_local(async move {
-            runtime::run(req, script_content, tx).await
-        });
+        let run_handle =
+            local.spawn_local(async move { runtime::run(req, script_content, tx).await });
 
-        let streaming = local.run_until(async {
-            rx.await.expect("Failed to receive streaming response")
-        }).await;
+        let streaming = local
+            .run_until(async { rx.await.expect("Failed to receive streaming response") })
+            .await;
 
         // Collect all body chunks
         let mut body = Vec::new();
@@ -47,12 +46,14 @@ fn main() -> Result<(), AnyError> {
         }
 
         // Ensure the runtime finished
-        local.run_until(async {
-            if let Err(e) = run_handle.await.unwrap() {
-                eprintln!("Error during script execution: {}", e);
-                std::process::exit(1);
-            }
-        }).await;
+        local
+            .run_until(async {
+                if let Err(e) = run_handle.await.unwrap() {
+                    eprintln!("Error during script execution: {}", e);
+                    std::process::exit(1);
+                }
+            })
+            .await;
 
         let resp = types::Response {
             status: streaming.head.status,

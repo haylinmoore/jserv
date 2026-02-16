@@ -38,8 +38,7 @@ async fn handle_request(
 
     match rt_handle.dispatch(req).await {
         Ok(streaming) => {
-            let mut builder = Response::builder()
-                .status(streaming.head.status as u16);
+            let mut builder = Response::builder().status(streaming.head.status as u16);
 
             for (key, value) in &streaming.head.headers {
                 builder = builder.header(key.as_str(), value.as_str());
@@ -99,13 +98,15 @@ async fn watch_config(
         eprintln!("Config changed, reloading...");
 
         let config_dir = Path::new(&config_path).parent().unwrap_or(Path::new("."));
-        let routes: Vec<runtime::RouteConfig> = config.routes.into_iter().map(|r| {
-            runtime::RouteConfig {
+        let routes: Vec<runtime::RouteConfig> = config
+            .routes
+            .into_iter()
+            .map(|r| runtime::RouteConfig {
                 host: r.host,
                 path: r.path,
                 script_path: config_dir.join(&r.script).to_string_lossy().into(),
-            }
-        }).collect();
+            })
+            .collect();
 
         match runtime::build_reload(routes) {
             Ok(reload) => {
@@ -133,32 +134,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let file_path = &args[1];
 
     let (rt_handle, listen_addr) = if file_path.ends_with(".toml") {
-        let config_str = fs::read_to_string(file_path)
-            .unwrap_or_else(|e| {
-                eprintln!("Error reading config {}: {}", file_path, e);
-                std::process::exit(1);
-            });
-        let config: Config = toml::from_str(&config_str)
-            .unwrap_or_else(|e| {
-                eprintln!("Error parsing config {}: {}", file_path, e);
-                std::process::exit(1);
-            });
+        let config_str = fs::read_to_string(file_path).unwrap_or_else(|e| {
+            eprintln!("Error reading config {}: {}", file_path, e);
+            std::process::exit(1);
+        });
+        let config: Config = toml::from_str(&config_str).unwrap_or_else(|e| {
+            eprintln!("Error parsing config {}: {}", file_path, e);
+            std::process::exit(1);
+        });
         let listen = config.listen.unwrap_or_else(|| "127.0.0.1:3000".into());
 
         // Resolve script paths relative to config file directory
         let config_dir = Path::new(file_path).parent().unwrap_or(Path::new("."));
 
-        let namespaces: HashMap<String, String> = config.namespaces.into_iter().map(|(name, path)| {
-            (name, config_dir.join(&path).to_string_lossy().into())
-        }).collect();
+        let namespaces: HashMap<String, String> = config
+            .namespaces
+            .into_iter()
+            .map(|(name, path)| (name, config_dir.join(&path).to_string_lossy().into()))
+            .collect();
 
-        let routes: Vec<runtime::RouteConfig> = config.routes.into_iter().map(|r| {
-            runtime::RouteConfig {
+        let routes: Vec<runtime::RouteConfig> = config
+            .routes
+            .into_iter()
+            .map(|r| runtime::RouteConfig {
                 host: r.host,
                 path: r.path,
                 script_path: config_dir.join(&r.script).to_string_lossy().into(),
-            }
-        }).collect();
+            })
+            .collect();
 
         let (handle, reload_tx) = runtime::create_with_config(routes, namespaces, 64).unwrap();
 
@@ -170,12 +173,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         (handle, listen)
     } else {
-        let script = fs::read_to_string(file_path)
-            .unwrap_or_else(|e| {
-                eprintln!("Error reading file {}: {}", file_path, e);
-                std::process::exit(1);
-            });
-        (runtime::create(script, 64).unwrap(), "127.0.0.1:3000".into())
+        let script = fs::read_to_string(file_path).unwrap_or_else(|e| {
+            eprintln!("Error reading file {}: {}", file_path, e);
+            std::process::exit(1);
+        });
+        (
+            runtime::create(script, 64).unwrap(),
+            "127.0.0.1:3000".into(),
+        )
     };
 
     let addr: SocketAddr = listen_addr.parse()?;

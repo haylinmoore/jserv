@@ -38,7 +38,8 @@ async fn concurrent_and_interleaved() {
             });
             return new Response(stream, { status: 200 });
         }
-    "#.to_string();
+    "#
+    .to_string();
 
     let handle = runtime::create(script, 32).unwrap();
 
@@ -63,7 +64,9 @@ async fn concurrent_and_interleaved() {
                 let body_str = String::from_utf8(body).unwrap();
                 assert!(
                     body_str.contains(&format!("/echo/{}", i)),
-                    "Expected path /echo/{} in body: {}", i, body_str
+                    "Expected path /echo/{} in body: {}",
+                    i,
+                    body_str
                 );
             }));
         }
@@ -114,7 +117,10 @@ async fn concurrent_and_interleaved() {
                 for c in 0..5 {
                     assert!(
                         body_str.contains(&format!("chunk{}:", c)),
-                        "Request {} missing chunk {}, body: {}", i, c, body_str
+                        "Request {} missing chunk {}, body: {}",
+                        i,
+                        c,
+                        body_str
                     );
                 }
             }));
@@ -140,10 +146,7 @@ async fn concurrent_and_interleaved() {
 
         // All 5 requests must have started
         for i in 0..5 {
-            assert!(
-                first_chunk[i] != usize::MAX,
-                "Request {} never started", i
-            );
+            assert!(first_chunk[i] != usize::MAX, "Request {} never started", i);
         }
 
         // The latest "first chunk" must arrive before the earliest "last chunk".
@@ -154,7 +157,9 @@ async fn concurrent_and_interleaved() {
             latest_start < earliest_finish,
             "Requests did not interleave! Latest first-chunk at timeline[{}], \
              earliest last-chunk at timeline[{}]. Timeline: {:?}",
-            latest_start, earliest_finish, *timeline
+            latest_start,
+            earliest_finish,
+            *timeline
         );
     }
 

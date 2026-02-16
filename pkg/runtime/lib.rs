@@ -1,25 +1,29 @@
 use anyhow::Error as AnyError;
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::fmt::Debug;
-use std::hash::{Hash, Hasher};
-use std::path::Path;
-use std::rc::Rc;
-use std::sync::Mutex;
-use std::sync::Arc;
-use url::Url;
-use types;
-use deno_core::{ascii_str_include, JsRuntime, ModuleLoadResponse, ModuleLoader,
-                ModuleLoadOptions, ModuleLoadReferrer, RuntimeOptions};
+use deno_core::{
+    ascii_str_include, JsRuntime, ModuleLoadOptions, ModuleLoadReferrer, ModuleLoadResponse,
+    ModuleLoader, RuntimeOptions,
+};
 use deno_crypto;
 use deno_fetch;
 use deno_net;
 use deno_web;
 use deno_webidl;
 use ops;
-use ops::streaming::{DispatchedRequest, RequestReceiver, RouteEntry, RouteTable, StreamingResponse};
+use ops::streaming::{
+    DispatchedRequest, RequestReceiver, RouteEntry, RouteTable, StreamingResponse,
+};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
+use types;
+use url::Url;
 
 fn hash_content(content: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -37,19 +41,91 @@ pub struct ReloadCommand {
 struct AllowAllPermissionDescriptorParser;
 
 impl deno_permissions::PermissionDescriptorParser for AllowAllPermissionDescriptorParser {
-    fn parse_read_descriptor(&self, _: &str) -> Result<deno_permissions::ReadDescriptor, deno_permissions::PathResolveError> { unreachable!() }
-    fn parse_write_descriptor(&self, _: &str) -> Result<deno_permissions::WriteDescriptor, deno_permissions::PathResolveError> { unreachable!() }
-    fn parse_net_descriptor(&self, _: &str) -> Result<deno_permissions::NetDescriptor, deno_permissions::NetDescriptorParseError> { unreachable!() }
-    fn parse_import_descriptor(&self, _: &str) -> Result<deno_permissions::ImportDescriptor, deno_permissions::NetDescriptorParseError> { unreachable!() }
-    fn parse_env_descriptor(&self, _: &str) -> Result<deno_permissions::EnvDescriptor, deno_permissions::EnvDescriptorParseError> { unreachable!() }
-    fn parse_sys_descriptor(&self, _: &str) -> Result<deno_permissions::SysDescriptor, deno_permissions::SysDescriptorParseError> { unreachable!() }
-    fn parse_allow_run_descriptor(&self, _: &str) -> Result<deno_permissions::AllowRunDescriptorParseResult, deno_permissions::RunDescriptorParseError> { unreachable!() }
-    fn parse_deny_run_descriptor(&self, _: &str) -> Result<deno_permissions::DenyRunDescriptor, deno_permissions::PathResolveError> { unreachable!() }
-    fn parse_ffi_descriptor(&self, _: &str) -> Result<deno_permissions::FfiDescriptor, deno_permissions::PathResolveError> { unreachable!() }
-    fn parse_path_query<'a>(&self, _: Cow<'a, Path>) -> Result<deno_permissions::PathQueryDescriptor<'a>, deno_permissions::PathResolveError> { unreachable!() }
-    fn parse_special_file_descriptor<'a>(&self, _: deno_permissions::PathQueryDescriptor<'a>) -> Result<deno_permissions::SpecialFilePathQueryDescriptor<'a>, deno_permissions::PathResolveError> { unreachable!() }
-    fn parse_net_query(&self, _: &str) -> Result<deno_permissions::NetDescriptor, deno_permissions::NetDescriptorParseError> { unreachable!() }
-    fn parse_run_query<'a>(&self, _: &'a str) -> Result<deno_permissions::RunQueryDescriptor<'a>, deno_permissions::RunDescriptorParseError> { unreachable!() }
+    fn parse_read_descriptor(
+        &self,
+        _: &str,
+    ) -> Result<deno_permissions::ReadDescriptor, deno_permissions::PathResolveError> {
+        unreachable!()
+    }
+    fn parse_write_descriptor(
+        &self,
+        _: &str,
+    ) -> Result<deno_permissions::WriteDescriptor, deno_permissions::PathResolveError> {
+        unreachable!()
+    }
+    fn parse_net_descriptor(
+        &self,
+        _: &str,
+    ) -> Result<deno_permissions::NetDescriptor, deno_permissions::NetDescriptorParseError> {
+        unreachable!()
+    }
+    fn parse_import_descriptor(
+        &self,
+        _: &str,
+    ) -> Result<deno_permissions::ImportDescriptor, deno_permissions::NetDescriptorParseError> {
+        unreachable!()
+    }
+    fn parse_env_descriptor(
+        &self,
+        _: &str,
+    ) -> Result<deno_permissions::EnvDescriptor, deno_permissions::EnvDescriptorParseError> {
+        unreachable!()
+    }
+    fn parse_sys_descriptor(
+        &self,
+        _: &str,
+    ) -> Result<deno_permissions::SysDescriptor, deno_permissions::SysDescriptorParseError> {
+        unreachable!()
+    }
+    fn parse_allow_run_descriptor(
+        &self,
+        _: &str,
+    ) -> Result<
+        deno_permissions::AllowRunDescriptorParseResult,
+        deno_permissions::RunDescriptorParseError,
+    > {
+        unreachable!()
+    }
+    fn parse_deny_run_descriptor(
+        &self,
+        _: &str,
+    ) -> Result<deno_permissions::DenyRunDescriptor, deno_permissions::PathResolveError> {
+        unreachable!()
+    }
+    fn parse_ffi_descriptor(
+        &self,
+        _: &str,
+    ) -> Result<deno_permissions::FfiDescriptor, deno_permissions::PathResolveError> {
+        unreachable!()
+    }
+    fn parse_path_query<'a>(
+        &self,
+        _: Cow<'a, Path>,
+    ) -> Result<deno_permissions::PathQueryDescriptor<'a>, deno_permissions::PathResolveError> {
+        unreachable!()
+    }
+    fn parse_special_file_descriptor<'a>(
+        &self,
+        _: deno_permissions::PathQueryDescriptor<'a>,
+    ) -> Result<
+        deno_permissions::SpecialFilePathQueryDescriptor<'a>,
+        deno_permissions::PathResolveError,
+    > {
+        unreachable!()
+    }
+    fn parse_net_query(
+        &self,
+        _: &str,
+    ) -> Result<deno_permissions::NetDescriptor, deno_permissions::NetDescriptorParseError> {
+        unreachable!()
+    }
+    fn parse_run_query<'a>(
+        &self,
+        _: &'a str,
+    ) -> Result<deno_permissions::RunQueryDescriptor<'a>, deno_permissions::RunDescriptorParseError>
+    {
+        unreachable!()
+    }
 }
 
 /// Minimal module loader that resolves `ttoef:` URLs for dynamic `import()`.
@@ -66,9 +142,15 @@ impl ModuleLoader for TtoefModuleLoader {
         _kind: deno_core::ResolutionKind,
     ) -> Result<deno_core::ModuleSpecifier, deno_error::JsErrorBox> {
         if specifier.starts_with("ttoef:") {
-            Ok(Url::parse(specifier).map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?)
+            Ok(
+                Url::parse(specifier)
+                    .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?,
+            )
         } else {
-            Err(deno_error::JsErrorBox::generic(format!("Cannot resolve module: {}", specifier)))
+            Err(deno_error::JsErrorBox::generic(format!(
+                "Cannot resolve module: {}",
+                specifier
+            )))
         }
     }
 
@@ -78,9 +160,10 @@ impl ModuleLoader for TtoefModuleLoader {
         _maybe_referrer: Option<&ModuleLoadReferrer>,
         _options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
-        ModuleLoadResponse::Sync(Err(deno_error::JsErrorBox::generic(
-            format!("Module not pre-loaded: {}", specifier)
-        )))
+        ModuleLoadResponse::Sync(Err(deno_error::JsErrorBox::generic(format!(
+            "Module not pre-loaded: {}",
+            specifier
+        ))))
     }
 }
 
@@ -123,9 +206,9 @@ fn build_extensions() -> Vec<deno_core::Extension> {
 }
 
 fn setup_permissions(runtime: &mut JsRuntime) {
-    let perms = deno_permissions::PermissionsContainer::allow_all(
-        Arc::new(AllowAllPermissionDescriptorParser),
-    );
+    let perms = deno_permissions::PermissionsContainer::allow_all(Arc::new(
+        AllowAllPermissionDescriptorParser,
+    ));
     runtime.op_state().borrow_mut().put(perms);
 }
 
@@ -140,9 +223,15 @@ impl RuntimeHandle {
     /// Dispatch a request and get back a streaming response.
     pub async fn dispatch(&self, req: types::Request) -> Result<StreamingResponse, AnyError> {
         let (response_tx, response_rx) = oneshot::channel();
-        self.request_tx.send(DispatchedRequest { request: req, response_tx }).await
+        self.request_tx
+            .send(DispatchedRequest {
+                request: req,
+                response_tx,
+            })
+            .await
             .map_err(|_| anyhow::anyhow!("Runtime channel closed"))?;
-        response_rx.await
+        response_rx
+            .await
             .map_err(|_| anyhow::anyhow!("Response channel closed"))
     }
 
@@ -205,13 +294,16 @@ pub fn build_reload(routes: Vec<RouteConfig>) -> Result<ReloadCommand, AnyError>
         }
     }
 
-    let route_table = RouteTable(routes.iter().map(|r| {
-        RouteEntry {
-            host: r.host.clone(),
-            path: r.path.clone(),
-            module_url: script_map[&r.script_path].clone(),
-        }
-    }).collect());
+    let route_table = RouteTable(
+        routes
+            .iter()
+            .map(|r| RouteEntry {
+                host: r.host.clone(),
+                path: r.path.clone(),
+                module_url: script_map[&r.script_path].clone(),
+            })
+            .collect(),
+    );
 
     let script_count = unique_scripts.len();
     Ok(ReloadCommand {
@@ -244,17 +336,26 @@ pub fn create_with_config(
         let local = LocalSet::new();
         rt.block_on(local.run_until(async {
             if let Err(e) = run_isolate_with_config(
-                reload.scripts, reload.route_table, request_rx, reload_rx, namespaces
-            ).await {
+                reload.scripts,
+                reload.route_table,
+                request_rx,
+                reload_rx,
+                namespaces,
+            )
+            .await
+            {
                 eprintln!("Runtime error: {}", e);
             }
         }));
     });
 
-    Ok((RuntimeHandle {
-        request_tx,
-        thread_handle: Arc::new(Mutex::new(Some(join_handle))),
-    }, reload_tx))
+    Ok((
+        RuntimeHandle {
+            request_tx,
+            thread_handle: Arc::new(Mutex::new(Some(join_handle))),
+        },
+        reload_tx,
+    ))
 }
 
 /// Internal: run the JS isolate with the given request receiver.
@@ -271,7 +372,10 @@ async fn run_isolate(
     });
 
     setup_permissions(&mut runtime);
-    runtime.op_state().borrow_mut().put(RequestReceiver(request_rx));
+    runtime
+        .op_state()
+        .borrow_mut()
+        .put(RequestReceiver(request_rx));
 
     // Load the user module (defines serve(), no TLA with custom async ops)
     load_side_module(&mut runtime, "ttoef:/user.js", user_script).await?;
@@ -313,7 +417,10 @@ async fn run_isolate_with_config(
     });
 
     setup_permissions(&mut runtime);
-    runtime.op_state().borrow_mut().put(RequestReceiver(request_rx));
+    runtime
+        .op_state()
+        .borrow_mut()
+        .put(RequestReceiver(request_rx));
     runtime.op_state().borrow_mut().put(route_table);
     let kv_manager = ops::kv::KvManager::new(namespaces)?;
     runtime.op_state().borrow_mut().put(kv_manager);
@@ -366,10 +473,12 @@ pub async fn run(
     let (request_tx, request_rx) = mpsc::channel(1);
 
     // Send the single request through the channel
-    request_tx.send(DispatchedRequest {
-        request: req,
-        response_tx,
-    }).await
+    request_tx
+        .send(DispatchedRequest {
+            request: req,
+            response_tx,
+        })
+        .await
         .map_err(|_| anyhow::anyhow!("Failed to send request"))?;
 
     // Drop sender so channel closes after one request

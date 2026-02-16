@@ -35,12 +35,16 @@ async fn config_based_routing() {
         "export function serve(request) { return new Response('hello from blog', { status: 200 }); }"
     );
 
-    let api_path = write_script(dir.path(), "api.js",
-        "export function serve(request) { return new Response('api handler', { status: 200 }); }"
+    let api_path = write_script(
+        dir.path(),
+        "api.js",
+        "export function serve(request) { return new Response('api handler', { status: 200 }); }",
     );
 
-    let default_path = write_script(dir.path(), "default.js",
-        "export function serve(request) { return new Response('default', { status: 200 }); }"
+    let default_path = write_script(
+        dir.path(),
+        "default.js",
+        "export function serve(request) { return new Response('default', { status: 200 }); }",
     );
 
     // Routes: specific hosts first, then catch-all. One host has no route
@@ -75,55 +79,75 @@ async fn config_based_routing() {
 
     // host_based_routing: example.com
     {
-        let (status, body) = dispatch_and_body(&handle, Request {
-            host: "example.com".into(),
-            path: "/".into(),
-            ..Default::default()
-        }).await;
+        let (status, body) = dispatch_and_body(
+            &handle,
+            Request {
+                host: "example.com".into(),
+                path: "/".into(),
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(status, 200);
         assert_eq!(body, "hello from example");
     }
 
     // host_based_routing: blog.example.com (non-api path)
     {
-        let (status, body) = dispatch_and_body(&handle, Request {
-            host: "blog.example.com".into(),
-            path: "/about".into(),
-            ..Default::default()
-        }).await;
+        let (status, body) = dispatch_and_body(
+            &handle,
+            Request {
+                host: "blog.example.com".into(),
+                path: "/about".into(),
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(status, 200);
         assert_eq!(body, "hello from blog");
     }
 
     // path_prefix_routing: blog.example.com /api/users
     {
-        let (status, body) = dispatch_and_body(&handle, Request {
-            host: "blog.example.com".into(),
-            path: "/api/users".into(),
-            ..Default::default()
-        }).await;
+        let (status, body) = dispatch_and_body(
+            &handle,
+            Request {
+                host: "blog.example.com".into(),
+                path: "/api/users".into(),
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(status, 200);
         assert_eq!(body, "api handler");
     }
 
     // catch_all: unknown host falls through to default
     {
-        let (status, body) = dispatch_and_body(&handle, Request {
-            host: "unknown.com".into(),
-            path: "/".into(),
-            ..Default::default()
-        }).await;
+        let (status, body) = dispatch_and_body(
+            &handle,
+            Request {
+                host: "unknown.com".into(),
+                path: "/".into(),
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(status, 200);
         assert_eq!(body, "default");
     }
 
     // host_with_port: example.com:3000 matches example.com (port stripped)
     {
-        let (status, body) = dispatch_and_body(&handle, Request {
-            host: "example.com:3000".into(),
-            path: "/".into(),
-            ..Default::default()
-        }).await;
+        let (status, body) = dispatch_and_body(
+            &handle,
+            Request {
+                host: "example.com:3000".into(),
+                path: "/".into(),
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(status, 200);
         assert_eq!(body, "hello from example");
     }

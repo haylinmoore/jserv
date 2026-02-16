@@ -43,7 +43,7 @@ fn validate_key(key: &str) -> Result<(), deno_error::JsErrorBox> {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
             return Err(deno_error::JsErrorBox::generic(
-                "Invalid key: segments must match [a-zA-Z0-9_-]+"
+                "Invalid key: segments must match [a-zA-Z0-9_-]+",
             ));
         }
     }
@@ -67,7 +67,9 @@ fn encode_value(value: &serde_json::Value) -> Result<Vec<u8>, deno_error::JsErro
             buf.extend_from_slice(&f.to_be_bytes());
             Ok(buf)
         }
-        _ => Err(deno_error::JsErrorBox::generic("KV values must be strings or numbers")),
+        _ => Err(deno_error::JsErrorBox::generic(
+            "KV values must be strings or numbers",
+        )),
     }
 }
 
@@ -87,7 +89,10 @@ fn decode_value(bytes: &[u8]) -> Result<serde_json::Value, deno_error::JsErrorBo
             let n = f64::from_be_bytes(bytes[1..9].try_into().unwrap());
             Ok(serde_json::json!(n))
         }
-        tag => Err(deno_error::JsErrorBox::generic(format!("Unknown value tag: {}", tag))),
+        tag => Err(deno_error::JsErrorBox::generic(format!(
+            "Unknown value tag: {}",
+            tag
+        ))),
     }
 }
 
@@ -100,10 +105,9 @@ pub fn op_kv_get(
 ) -> Result<serde_json::Value, deno_error::JsErrorBox> {
     validate_key(key)?;
     let manager = state.borrow::<KvManager>();
-    let db = manager
-        .databases
-        .get(namespace)
-        .ok_or_else(|| deno_error::JsErrorBox::generic(format!("Unknown namespace: {}", namespace)))?;
+    let db = manager.databases.get(namespace).ok_or_else(|| {
+        deno_error::JsErrorBox::generic(format!("Unknown namespace: {}", namespace))
+    })?;
     let txn = db.begin_read().map_err(je)?;
     let table = match txn.open_table(KV_TABLE) {
         Ok(t) => t,
@@ -126,10 +130,9 @@ pub fn op_kv_set(
     validate_key(key)?;
     let encoded = encode_value(&value)?;
     let manager = state.borrow::<KvManager>();
-    let db = manager
-        .databases
-        .get(namespace)
-        .ok_or_else(|| deno_error::JsErrorBox::generic(format!("Unknown namespace: {}", namespace)))?;
+    let db = manager.databases.get(namespace).ok_or_else(|| {
+        deno_error::JsErrorBox::generic(format!("Unknown namespace: {}", namespace))
+    })?;
     let txn = db.begin_write().map_err(je)?;
     {
         let mut table = txn.open_table(KV_TABLE).map_err(je)?;
@@ -147,10 +150,9 @@ pub fn op_kv_delete(
 ) -> Result<bool, deno_error::JsErrorBox> {
     validate_key(key)?;
     let manager = state.borrow::<KvManager>();
-    let db = manager
-        .databases
-        .get(namespace)
-        .ok_or_else(|| deno_error::JsErrorBox::generic(format!("Unknown namespace: {}", namespace)))?;
+    let db = manager.databases.get(namespace).ok_or_else(|| {
+        deno_error::JsErrorBox::generic(format!("Unknown namespace: {}", namespace))
+    })?;
     let txn = db.begin_write().map_err(je)?;
     let existed = {
         let mut table = txn.open_table(KV_TABLE).map_err(je)?;
@@ -172,10 +174,9 @@ pub fn op_kv_list(
         validate_key(prefix)?;
     }
     let manager = state.borrow::<KvManager>();
-    let db = manager
-        .databases
-        .get(namespace)
-        .ok_or_else(|| deno_error::JsErrorBox::generic(format!("Unknown namespace: {}", namespace)))?;
+    let db = manager.databases.get(namespace).ok_or_else(|| {
+        deno_error::JsErrorBox::generic(format!("Unknown namespace: {}", namespace))
+    })?;
     let txn = db.begin_read().map_err(je)?;
     let table = match txn.open_table(KV_TABLE) {
         Ok(t) => t,
@@ -204,7 +205,4 @@ pub fn op_kv_list(
     Ok(keys)
 }
 
-extension!(
-    kv,
-    ops = [op_kv_get, op_kv_set, op_kv_delete, op_kv_list],
-);
+extension!(kv, ops = [op_kv_get, op_kv_set, op_kv_delete, op_kv_list],);

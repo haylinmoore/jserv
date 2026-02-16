@@ -1,12 +1,6 @@
 [workspace]
 resolver = "2"
-members = [
-    "pkg/runtime",
-    "bin/cli",
-    "pkg/ops", 
-    "pkg/types",
-    "bin/http-simple"
-]
+members = ["pkg/runtime", "bin/cli", "pkg/ops", "pkg/types", "bin/http-simple"]
 
 [workspace.dependencies]
 deno_core = "0.385.0"
