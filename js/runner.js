@@ -1,5 +1,5 @@
 const { op_recv_request, op_get_request, op_match_route, op_start_response,
-        op_send_body_chunk, op_finish_body } = Deno.core.ops;
+        op_send_body_chunk, op_finish_body, op_read_request_body } = Deno.core.ops;
 
 const handlerCache = new Map();
 
@@ -22,8 +22,21 @@ async function handleRequest(reqRid) {
       op_finish_body(bodyRid);
       return;
     }
+    let body = null;
+    if (raw.method !== "GET" && raw.method !== "HEAD") {
+      body = new ReadableStream({
+        async pull(controller) {
+          const chunk = await op_read_request_body(raw.bodyRid);
+          if (chunk) {
+            controller.enqueue(new Uint8Array(chunk));
+          } else {
+            controller.close();
+          }
+        }
+      });
+    }
     const request = new Request("http://" + raw.host + raw.path, {
-      method: raw.method, headers: raw.headers,
+      method: raw.method, headers: raw.headers, body,
     });
     const response = await handler(request);
     const headers = {};

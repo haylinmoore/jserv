@@ -50,3 +50,13 @@ impl deno_core::Resource for BodyStreamResource {
         "bodyStream".into()
     }
 }
+
+pub struct RequestBodyResource {
+    pub receiver: RefCell<Option<mpsc::Receiver<Bytes>>>,
+}
+
+impl deno_core::Resource for RequestBodyResource {
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        "requestBody".into()
+    }
+}

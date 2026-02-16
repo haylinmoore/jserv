@@ -1,19 +1,21 @@
 pub use bytes::Bytes;
+use tokio::sync::mpsc;
 
-#[derive(Debug)]
 pub struct Request {
     pub headers: Vec<(String, String)>,
     pub host: String,
     pub path: String,
     pub method: String,
-    pub body: Bytes,
+    pub body: mpsc::Receiver<Bytes>,
 }
 
 impl Default for Request {
     fn default() -> Self {
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
         Request {
             headers: vec![],
-            body: Bytes::new(),
+            body: rx,
             path: "/".to_string(),
             host: "localhost".to_string(),
             method: "GET".to_string(),

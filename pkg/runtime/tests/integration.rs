@@ -1,5 +1,5 @@
-use types::Request;
-use tokio::sync::oneshot;
+use types::{Bytes, Request};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
 
 async fn run_script(req: Request, script: &str) -> types::Response {
@@ -176,5 +176,87 @@ async fn runtime_integration() {
 
         let full_body: Vec<u8> = chunks.into_iter().flatten().collect();
         assert_eq!(full_body, b"chunk1chunk2chunk3");
+    }
+
+    // post_text_body — proves POST request body is readable via request.text()
+    {
+        let (body_tx, body_rx) = mpsc::channel::<Bytes>(1);
+        body_tx.send(Bytes::from("hello from POST")).await.unwrap();
+        drop(body_tx);
+
+        let req = Request {
+            method: "POST".into(),
+            path: "/".into(),
+            host: "localhost".into(),
+            body: body_rx,
+            ..Default::default()
+        };
+
+        let resp = run_script(req, r#"
+            export async function serve(request) {
+                const body = await request.text();
+                return new Response("body=" + body, { status: 200 });
+            }
+        "#).await;
+
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body.as_ref(), b"body=hello from POST");
+    }
+
+    // put_json_body — proves PUT with JSON body is readable via request.json()
+    {
+        let (body_tx, body_rx) = mpsc::channel::<Bytes>(1);
+        body_tx.send(Bytes::from(r#"{"key":"test","value":42}"#)).await.unwrap();
+        drop(body_tx);
+
+        let req = Request {
+            method: "PUT".into(),
+            path: "/".into(),
+            host: "localhost".into(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: body_rx,
+        };
+
+        let resp = run_script(req, r#"
+            export async function serve(request) {
+                const data = await request.json();
+                return new Response("key=" + data.key + " value=" + data.value, { status: 200 });
+            }
+        "#).await;
+
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body.as_ref(), b"key=test value=42");
+    }
+
+    // post_multipart_body — proves larger body streamed across multiple chunks
+    {
+        let (body_tx, body_rx) = mpsc::channel::<Bytes>(1);
+
+        let req = Request {
+            method: "POST".into(),
+            path: "/".into(),
+            host: "localhost".into(),
+            body: body_rx,
+            ..Default::default()
+        };
+
+        // Spawn a task to send body chunks concurrently with the runtime
+        let send_handle = tokio::spawn(async move {
+            body_tx.send(Bytes::from("chunk1-")).await.unwrap();
+            body_tx.send(Bytes::from("chunk2-")).await.unwrap();
+            body_tx.send(Bytes::from("chunk3")).await.unwrap();
+            drop(body_tx);
+        });
+
+        let resp = run_script(req, r#"
+            export async function serve(request) {
+                const body = await request.text();
+                return new Response("got:" + body, { status: 200 });
+            }
+        "#).await;
+
+        send_handle.await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body.as_ref(), b"got:chunk1-chunk2-chunk3");
     }
 }

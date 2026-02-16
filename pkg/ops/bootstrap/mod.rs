@@ -8,7 +8,7 @@ use deno_core::v8;
 use serde::Deserialize;
 use types;
 
-use crate::streaming::{BodyStreamResource, RequestReceiver, RequestResource, RouteTable, StreamingResponse};
+use crate::streaming::{BodyStreamResource, RequestBodyResource, RequestReceiver, RequestResource, RouteTable, StreamingResponse};
 
 #[op2(async)]
 #[smi]
@@ -71,6 +71,15 @@ pub fn op_get_request<'s>(
     set_obj_property_string(scope, obj, "path", &req.path);
 
     set_headers_object(scope, obj, req.headers);
+
+    // Register the request body receiver as a resource so JS can stream it
+    let body_resource = RequestBodyResource {
+        receiver: RefCell::new(Some(req.body)),
+    };
+    let body_rid = state.resource_table.add(body_resource);
+    let body_rid_key = v8::String::new(scope, "bodyRid").unwrap().into();
+    let body_rid_val = v8::Integer::new(scope, body_rid as i32).into();
+    obj.set(scope, body_rid_key, body_rid_val);
 
     obj.into()
 }
@@ -167,6 +176,38 @@ pub fn op_finish_body(
     let _ = state.resource_table.take_any(rid);
 }
 
+#[op2(async)]
+#[serde]
+pub async fn op_read_request_body(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: u32,
+) -> Result<Option<deno_core::ToJsBuffer>, deno_core::error::AnyError> {
+    let resource = {
+        let state = state.borrow();
+        state.resource_table.get::<RequestBodyResource>(rid)?
+    };
+
+    let mut receiver = resource.receiver.borrow_mut().take()
+        .ok_or_else(|| deno_core::error::generic_error("request body receiver already taken"))?;
+
+    let chunk = receiver.recv().await;
+
+    match chunk {
+        Some(data) => {
+            *resource.receiver.borrow_mut() = Some(receiver);
+            Ok(Some(deno_core::ToJsBuffer::from(data.to_vec())))
+        }
+        None => {
+            // Stream done — drop receiver and resource ref, then clean up
+            drop(receiver);
+            drop(resource);
+            let mut state = state.borrow_mut();
+            let _ = state.resource_table.take_any(rid);
+            Ok(None)
+        }
+    }
+}
+
 fn set_headers_object<'s>(
     scope: &mut v8::HandleScope<'s>,
     obj: v8::Local<v8::Object>,
@@ -202,7 +243,7 @@ fn set_obj_property_string<'s>(
 
 extension!(
     bootstrap,
-    ops = [op_recv_request, op_get_request, op_match_route, op_start_response, op_send_body_chunk, op_finish_body],
+    ops = [op_recv_request, op_get_request, op_match_route, op_start_response, op_send_body_chunk, op_finish_body, op_read_request_body],
     esm_entry_point = "ext:bootstrap/bootstrap/bootstrap.js",
     esm = ["bootstrap/bootstrap.js"],
 );

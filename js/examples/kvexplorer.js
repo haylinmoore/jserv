@@ -1,4 +1,4 @@
-export function serve(request) {
+export async function serve(request) {
   const url = new URL(request.url);
   const path = url.pathname;
   const p = url.searchParams;
@@ -25,13 +25,14 @@ export function serve(request) {
     return json({ key, value, type: typeof value });
   }
 
-  if (path === "/api/set") {
-    const ns = p.get("ns");
-    const key = p.get("key");
-    const type = p.get("type") || "string";
-    let value = p.get("value");
+  if (path === "/api/set" && request.method === "POST") {
+    const body = await request.json();
+    const ns = body.ns;
+    const key = body.key;
+    const type = body.type || "string";
+    let value = body.value;
     if (!ns || !key) return json({ error: "missing ns or key" }, 400);
-    if (value === null) value = "";
+    if (value === undefined || value === null) value = "";
     if (type === "number") {
       value = Number(value);
       if (Number.isNaN(value)) return json({ error: "invalid number" }, 400);
@@ -41,9 +42,10 @@ export function serve(request) {
     return json({ ok: true, key, value, type: typeof value });
   }
 
-  if (path === "/api/delete") {
-    const ns = p.get("ns");
-    const key = p.get("key");
+  if (path === "/api/delete" && request.method === "POST") {
+    const body = await request.json();
+    const ns = body.ns;
+    const key = body.key;
     if (!ns || !key) return json({ error: "missing ns or key" }, 400);
     const db = kv(ns);
     const deleted = db.delete(key);
@@ -260,18 +262,16 @@ button { font-family: inherit; font-size: inherit; padding: 4px 10px; cursor: po
     render();
   }
 
-  function apiUrl(path, params) {
-    const u = new URL(path, location.href);
-    for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
-    return u.toString();
-  }
-
   async function createKey() {
     const key = $("#new-key").value.trim();
     const type = $("#new-type").value;
     const value = $("#new-value").value;
     if (!key) { $("#new-status").textContent = "Key is required"; return; }
-    const res = await fetch(apiUrl("/api/set", { ns, key, value, type }));
+    const res = await fetch("/api/set", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ns, key, value, type }),
+    });
     const data = await res.json();
     if (data.error) { $("#new-status").textContent = "Error: " + data.error; return; }
     $("#new-panel").classList.remove("visible");
@@ -282,7 +282,11 @@ button { font-family: inherit; font-size: inherit; padding: 4px 10px; cursor: po
     const key = $("#edit-key").value;
     const type = $("#edit-type").value;
     const value = $("#edit-value").value;
-    const res = await fetch(apiUrl("/api/set", { ns, key, value, type }));
+    const res = await fetch("/api/set", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ns, key, value, type }),
+    });
     const data = await res.json();
     if (data.error) { $("#edit-status").textContent = "Error: " + data.error; return; }
     $("#edit-status").textContent = "Saved";
@@ -292,7 +296,11 @@ button { font-family: inherit; font-size: inherit; padding: 4px 10px; cursor: po
   async function deleteKey() {
     const key = $("#edit-key").value;
     if (!confirm("Delete " + key + "?")) return;
-    const res = await fetch(apiUrl("/api/delete", { ns, key }));
+    const res = await fetch("/api/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ns, key }),
+    });
     const data = await res.json();
     if (data.error) { $("#edit-status").textContent = "Error: " + data.error; return; }
     selectedKey = null;

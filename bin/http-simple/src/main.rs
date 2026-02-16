@@ -34,16 +34,7 @@ async fn handle_request(
     req: hyper::Request<hyper::body::Incoming>,
     rt_handle: runtime::RuntimeHandle,
 ) -> Result<Response<hypertranslate::StreamingBody>, Infallible> {
-    let req = hypertranslate::translate_hyper_request(req).await;
-
-    if req.is_err() {
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let _ = tx.send(bytes::Bytes::from("Error parsing request")).await;
-        drop(tx);
-        return Ok(Response::new(hypertranslate::StreamingBody::new(rx)));
-    }
-
-    let req = req.unwrap();
+    let req = hypertranslate::translate_hyper_request(req);
 
     match rt_handle.dispatch(req).await {
         Ok(streaming) => {
