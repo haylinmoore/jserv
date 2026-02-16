@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Write;
 
 use types::Request;
@@ -70,7 +71,7 @@ async fn config_based_routing() {
         },
     ];
 
-    let (handle, _reload_tx) = runtime::create_with_config(routes, 32).unwrap();
+    let (handle, _reload_tx) = runtime::create_with_config(routes, HashMap::new(), 32).unwrap();
 
     // host_based_routing: example.com
     {

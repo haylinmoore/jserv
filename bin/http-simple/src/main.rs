@@ -1,4 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::env;
 use std::fs;
@@ -17,6 +18,8 @@ mod hypertranslate;
 #[derive(Deserialize)]
 struct Config {
     listen: Option<String>,
+    #[serde(default)]
+    namespaces: HashMap<String, String>,
     routes: Vec<ConfigRoute>,
 }
 
@@ -153,6 +156,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         // Resolve script paths relative to config file directory
         let config_dir = Path::new(file_path).parent().unwrap_or(Path::new("."));
+
+        let namespaces: HashMap<String, String> = config.namespaces.into_iter().map(|(name, path)| {
+            (name, config_dir.join(&path).to_string_lossy().into())
+        }).collect();
+
         let routes: Vec<runtime::RouteConfig> = config.routes.into_iter().map(|r| {
             runtime::RouteConfig {
                 host: r.host,
@@ -161,7 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }).collect();
 
-        let (handle, reload_tx) = runtime::create_with_config(routes, 64).unwrap();
+        let (handle, reload_tx) = runtime::create_with_config(routes, namespaces, 64).unwrap();
 
         // Spawn file watcher for hot-reload
         let config_path = file_path.to_string();

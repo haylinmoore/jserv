@@ -492,3 +492,13 @@ Deno.stdout = {}
 Deno.stdout.writeSync = function (data) {
   globalThis.console.log(new TextDecoder().decode(data));
 }
+
+globalThis.kv = function(namespace) {
+  const { op_kv_get, op_kv_set, op_kv_delete, op_kv_list } = Deno.core.ops;
+  return {
+    get: (key) => op_kv_get(namespace, key),
+    set: (key, value) => op_kv_set(namespace, key, value),
+    delete: (key) => op_kv_delete(namespace, key),
+    list: (prefix) => op_kv_list(namespace, prefix),
+  };
+};

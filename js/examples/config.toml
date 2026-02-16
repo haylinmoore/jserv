@@ -1,5 +1,8 @@
 listen = "127.0.0.1:3000"
 
+[namespaces]
+count = "./data/count.redb"
+
 [[routes]]
 host = "proxy.localhost"
 script = "proxy.js"

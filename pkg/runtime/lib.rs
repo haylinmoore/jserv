@@ -140,6 +140,7 @@ fn build_extensions() -> Vec<deno_core::Extension> {
         deno_fetch::deno_fetch::init_ops_and_esm::<Permissions>(fetch_options),
         deno_crypto::deno_crypto::init_ops_and_esm(None),
         ops::bootstrap::bootstrap::init_ops_and_esm(),
+        ops::kv::kv::init_ops_and_esm(),
     ]
 }
 
@@ -241,6 +242,7 @@ pub fn build_reload(routes: Vec<RouteConfig>) -> Result<ReloadCommand, AnyError>
 /// Returns a `RuntimeHandle` and a `Sender` for hot-reloading config.
 pub fn create_with_config(
     routes: Vec<RouteConfig>,
+    namespaces: HashMap<String, String>,
     request_buffer: usize,
 ) -> Result<(RuntimeHandle, mpsc::Sender<ReloadCommand>), AnyError> {
     let reload = build_reload(routes)?;
@@ -257,7 +259,7 @@ pub fn create_with_config(
         let local = LocalSet::new();
         rt.block_on(local.run_until(async {
             if let Err(e) = run_isolate_with_config(
-                reload.scripts, reload.route_table, request_rx, reload_rx
+                reload.scripts, reload.route_table, request_rx, reload_rx, namespaces
             ).await {
                 eprintln!("Runtime error: {}", e);
             }
@@ -315,6 +317,7 @@ async fn run_isolate_with_config(
     route_table: RouteTable,
     request_rx: mpsc::Receiver<DispatchedRequest>,
     mut reload_rx: mpsc::Receiver<ReloadCommand>,
+    namespaces: HashMap<String, String>,
 ) -> Result<(), AnyError> {
     let extensions = build_extensions();
 
@@ -327,6 +330,8 @@ async fn run_isolate_with_config(
     runtime.op_state().borrow_mut().put(Permissions {});
     runtime.op_state().borrow_mut().put(RequestReceiver(request_rx));
     runtime.op_state().borrow_mut().put(route_table);
+    let kv_manager = ops::kv::KvManager::new(namespaces)?;
+    runtime.op_state().borrow_mut().put(kv_manager);
 
     // Load all site scripts as side modules
     for (module_url, code) in scripts {

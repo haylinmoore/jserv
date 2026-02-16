@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Write;
 
 use types::Request;
@@ -27,7 +28,7 @@ async fn no_match_returns_404() {
         },
     ];
 
-    let (handle, _reload_tx) = runtime::create_with_config(routes, 32).unwrap();
+    let (handle, _reload_tx) = runtime::create_with_config(routes, HashMap::new(), 32).unwrap();
 
     // Matched host works
     let streaming = handle.dispatch(Request {
