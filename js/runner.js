@@ -8,23 +8,86 @@ const {
   op_read_request_body,
 } = Deno.core.ops;
 
-const handlerCache = new Map();
+const moduleCache = new Map();
 
-async function getHandler(host, path) {
+async function getModule(host, path) {
   const module = op_match_route(host, path);
   if (module === null || module === undefined) return null;
-  if (handlerCache.has(module)) return handlerCache.get(module);
+  if (moduleCache.has(module)) return moduleCache.get(module);
   const m = await import(module);
-  if (m.serve) {
-    handlerCache.set(module, m.serve);
-    return m.serve;
-  }
-  return null;
+  moduleCache.set(module, m);
+  return m;
+}
+
+async function getHandler(host, path) {
+  const m = await getModule(host, path);
+  return m && m.serve ? m.serve : null;
 }
 
 async function handleRequest(reqRid) {
   try {
     const raw = op_get_request(reqRid);
+
+    // WebSocket upgrade path
+    if (
+      raw.headers["upgrade"] &&
+      raw.headers["upgrade"].toLowerCase() === "websocket"
+    ) {
+      const mod = await getModule(raw.host, raw.path);
+      if (!mod || !mod.serveWebSocket) {
+        // No WS handler - activate outgoing channel and close
+        const outRid = op_start_response(reqRid, { status: 101, headers: {} });
+        op_finish_body(outRid);
+        return;
+      }
+
+      const request = new Request("http://" + raw.host + raw.path, {
+        method: raw.method,
+        headers: raw.headers,
+      });
+
+      // Activate outgoing channel (101 already sent by Hyper)
+      const outRid = op_start_response(reqRid, { status: 101, headers: {} });
+
+      const stream = {
+        async recv() {
+          const data = await op_read_request_body(raw.bodyRid);
+          return data ? new TextDecoder().decode(new Uint8Array(data)) : null;
+        },
+        async send(msg) {
+          await op_send_body_chunk(
+            outRid,
+            new TextEncoder().encode(String(msg)),
+          );
+        },
+        close() {
+          op_finish_body(outRid);
+        },
+      };
+
+      let closed = false;
+      const guardedStream = {
+        recv: stream.recv,
+        send: stream.send,
+        close() {
+          if (!closed) {
+            closed = true;
+            op_finish_body(outRid);
+          }
+        },
+      };
+
+      try {
+        await mod.serveWebSocket(request, guardedStream);
+      } catch (e) {
+        console.error("WS handler error:", e?.message || String(e));
+      } finally {
+        guardedStream.close();
+      }
+      return;
+    }
+
+    // Normal HTTP path
     const handler = await getHandler(raw.host, raw.path);
     if (!handler) {
       const bodyRid = op_start_response(reqRid, { status: 404, headers: {} });
@@ -73,7 +136,7 @@ async function handleRequest(reqRid) {
     }
     op_finish_body(bodyRid);
   } catch (e) {
-    console.error("Error handling request:", e);
+    console.error("Error handling request:", e?.message || String(e));
   }
 }
 

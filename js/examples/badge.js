@@ -8,6 +8,16 @@ function getPixels() {
   return db.get(KEY) || "0".repeat(TOTAL);
 }
 
+export async function serveWebSocket(request, stream) {
+  for await (const change of db.watch("badge")) {
+    try {
+      await stream.send(JSON.stringify(change));
+    } catch {
+      break;
+    }
+  }
+}
+
 export async function serve(request) {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -140,13 +150,42 @@ td.off { background: #fff; }
     }
   });
 
+  let previewTimer = null;
+  function refreshPreview() {
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(() => {
+      document.getElementById("preview").src = "/badge.png?" + Date.now();
+    }, 500);
+  }
+
   document.addEventListener("mouseup", () => {
     if (painting) {
       painting = false;
       paintValue = null;
-      document.getElementById("preview").src = "/badge.png?" + Date.now();
+      refreshPreview();
     }
   });
+
+  // Live updates via WebSocket
+  function connectWS() {
+    const ws = new WebSocket("ws://" + location.host + "/");
+    ws.onmessage = (e) => {
+      try {
+        const { key, value } = JSON.parse(e.data);
+        if (key === "${KEY}" && typeof value === "string") {
+          pixels = value.split("");
+          for (let y = 0; y < H; y++) {
+            for (let x = 0; x < W; x++) {
+              cells[y][x].className = pixels[y * W + x] === "1" ? "on" : "off";
+            }
+          }
+          refreshPreview();
+        }
+      } catch {}
+    };
+    ws.onclose = () => setTimeout(connectWS, 2000);
+  }
+  connectWS();
 })();
 </script>
 </body>

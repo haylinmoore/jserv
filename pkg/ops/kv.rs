@@ -1,7 +1,10 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use deno_core::{extension, op2, OpState};
 use redb::ReadableTable;
+use tokio::sync::broadcast;
 
 const KV_TABLE: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("kv");
 
@@ -12,13 +15,21 @@ fn je(e: impl std::fmt::Display) -> deno_error::JsErrorBox {
     deno_error::JsErrorBox::generic(e.to_string())
 }
 
+#[derive(Clone, serde::Serialize)]
+pub struct KvChange {
+    pub key: String,
+    pub value: Option<serde_json::Value>,
+}
+
 pub struct KvManager {
     databases: HashMap<String, redb::Database>,
+    pub watchers: HashMap<String, broadcast::Sender<KvChange>>,
 }
 
 impl KvManager {
     pub fn new(namespaces: HashMap<String, String>) -> Result<Self, anyhow::Error> {
         let mut databases = HashMap::new();
+        let mut watchers = HashMap::new();
         for (name, path) in namespaces {
             if let Some(parent) = std::path::Path::new(&path).parent() {
                 if !parent.as_os_str().is_empty() {
@@ -26,9 +37,25 @@ impl KvManager {
                 }
             }
             let db = redb::Database::create(&path)?;
+            let (tx, _) = broadcast::channel(64);
+            watchers.insert(name.clone(), tx);
             databases.insert(name, db);
         }
-        Ok(Self { databases })
+        Ok(Self {
+            databases,
+            watchers,
+        })
+    }
+}
+
+pub struct KvWatchResource {
+    pub receiver: RefCell<Option<broadcast::Receiver<KvChange>>>,
+    pub prefix: String,
+}
+
+impl deno_core::Resource for KvWatchResource {
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        "kvWatch".into()
     }
 }
 
@@ -139,6 +166,13 @@ pub fn op_kv_set(
         table.insert(key, encoded.as_slice()).map_err(je)?;
     }
     txn.commit().map_err(je)?;
+    // Broadcast change to watchers
+    if let Some(tx) = manager.watchers.get(namespace) {
+        let _ = tx.send(KvChange {
+            key: key.to_string(),
+            value: Some(value),
+        });
+    }
     Ok(())
 }
 
@@ -160,6 +194,15 @@ pub fn op_kv_delete(
         removed.is_some()
     };
     txn.commit().map_err(je)?;
+    // Broadcast deletion to watchers
+    if existed {
+        if let Some(tx) = manager.watchers.get(namespace) {
+            let _ = tx.send(KvChange {
+                key: key.to_string(),
+                value: None,
+            });
+        }
+    }
     Ok(existed)
 }
 
@@ -205,4 +248,85 @@ pub fn op_kv_list(
     Ok(keys)
 }
 
-extension!(kv, ops = [op_kv_get, op_kv_set, op_kv_delete, op_kv_list],);
+#[op2(fast)]
+#[smi]
+pub fn op_kv_watch(
+    state: &mut OpState,
+    #[string] namespace: &str,
+    #[string] prefix: &str,
+) -> Result<u32, deno_error::JsErrorBox> {
+    let manager = state.borrow::<KvManager>();
+    let tx = manager.watchers.get(namespace).ok_or_else(|| {
+        deno_error::JsErrorBox::generic(format!("Unknown namespace: {}", namespace))
+    })?;
+    let receiver = tx.subscribe();
+    let resource = KvWatchResource {
+        receiver: RefCell::new(Some(receiver)),
+        prefix: prefix.to_string(),
+    };
+    let rid = state.resource_table.add(resource);
+    Ok(rid)
+}
+
+#[op2]
+#[serde]
+pub async fn op_kv_watch_next(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: u32,
+) -> Result<Option<KvChange>, deno_error::JsErrorBox> {
+    let resource = {
+        let state = state.borrow();
+        state
+            .resource_table
+            .get::<KvWatchResource>(rid)
+            .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?
+    };
+
+    let mut receiver = resource
+        .receiver
+        .borrow_mut()
+        .take()
+        .ok_or_else(|| deno_error::JsErrorBox::generic("kv watch receiver already taken"))?;
+    let prefix = resource.prefix.clone();
+
+    loop {
+        match receiver.recv().await {
+            Ok(change) => {
+                if prefix.is_empty() || change.key.starts_with(&prefix) {
+                    *resource.receiver.borrow_mut() = Some(receiver);
+                    return Ok(Some(change));
+                }
+                // Skip non-matching prefix, keep looping
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+                // Channel closed
+                drop(receiver);
+                drop(resource);
+                let mut state = state.borrow_mut();
+                let _ = state.resource_table.take_any(rid);
+                return Ok(None);
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                // Missed some messages, continue
+            }
+        }
+    }
+}
+
+#[op2(fast)]
+pub fn op_kv_watch_close(state: &mut OpState, #[smi] rid: u32) {
+    let _ = state.resource_table.take_any(rid);
+}
+
+extension!(
+    kv,
+    ops = [
+        op_kv_get,
+        op_kv_set,
+        op_kv_delete,
+        op_kv_list,
+        op_kv_watch,
+        op_kv_watch_next,
+        op_kv_watch_close
+    ],
+);

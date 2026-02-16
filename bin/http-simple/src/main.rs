@@ -7,12 +7,16 @@ use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::Path;
 
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::Response;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::{self, handshake::derive_accept_key, protocol::Role};
 mod hypertranslate;
 
 #[derive(Deserialize)]
@@ -34,6 +38,18 @@ async fn handle_request(
     req: hyper::Request<hyper::body::Incoming>,
     rt_handle: runtime::RuntimeHandle,
 ) -> Result<Response<hypertranslate::StreamingBody>, Infallible> {
+    // WebSocket upgrade detection
+    let is_ws = req
+        .headers()
+        .get("upgrade")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+
+    if is_ws {
+        return handle_websocket_upgrade(req, rt_handle).await;
+    }
+
     let req = hypertranslate::translate_hyper_request(req);
 
     match rt_handle.dispatch(req).await {
@@ -55,6 +71,131 @@ async fn handle_request(
             Ok(Response::new(hypertranslate::StreamingBody::new(rx)))
         }
     }
+}
+
+async fn handle_websocket_upgrade(
+    req: hyper::Request<hyper::body::Incoming>,
+    rt_handle: runtime::RuntimeHandle,
+) -> Result<Response<hypertranslate::StreamingBody>, Infallible> {
+    // Extract WebSocket key for accept header
+    let ws_key = req
+        .headers()
+        .get("sec-websocket-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let accept_key = derive_accept_key(ws_key.as_bytes());
+
+    // Extract request metadata before consuming the request
+    let (parts, _body) = req.into_parts();
+    let path = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| parts.uri.path().to_string());
+    let host = parts
+        .headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost")
+        .to_string();
+    let mut headers = Vec::new();
+    for (key, value) in &parts.headers {
+        headers.push((
+            key.as_str().to_string(),
+            value.to_str().unwrap_or("").to_string(),
+        ));
+    }
+
+    // Reconstruct the request so we can get the upgrade future
+    let req = hyper::Request::from_parts(parts, _body);
+    let on_upgrade = hyper::upgrade::on(req);
+
+    // Create the incoming channel (WS client -> JS)
+    let (in_tx, in_rx) = mpsc::channel::<Bytes>(32);
+
+    // Build the types::Request that JS will see
+    let request = types::Request {
+        host: host.clone(),
+        path: path.clone(),
+        method: "GET".to_string(),
+        headers,
+        body: in_rx,
+    };
+
+    // Spawn bridge task
+    tokio::spawn(async move {
+        let upgraded = match on_upgrade.await {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("WebSocket upgrade failed: {}", e);
+                return;
+            }
+        };
+
+        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            TokioIo::new(upgraded),
+            Role::Server,
+            None,
+        )
+        .await;
+        let (mut ws_write, mut ws_read) = ws.split();
+
+        // Reader task: WS frames -> in_tx (feeds op_read_request_body)
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = ws_read.next().await {
+                match msg {
+                    tungstenite::Message::Text(t) => {
+                        if in_tx
+                            .send(Bytes::from(t.as_bytes().to_vec()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    tungstenite::Message::Binary(b) => {
+                        if in_tx.send(Bytes::from(b)).await.is_err() {
+                            break;
+                        }
+                    }
+                    tungstenite::Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            // in_tx dropped -> op_read_request_body returns null
+        });
+
+        // Dispatch to JS runtime and bridge outgoing
+        if let Ok(streaming) = rt_handle.dispatch(request).await {
+            let mut body_rx = streaming.body;
+            while let Some(chunk) = body_rx.recv().await {
+                let text = String::from_utf8_lossy(&chunk).into_owned();
+                if ws_write
+                    .send(tungstenite::Message::Text(text.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = ws_write.close().await;
+        }
+    });
+
+    // Return 101 Switching Protocols immediately
+    let (tx, rx) = mpsc::channel::<Bytes>(1);
+    drop(tx); // Empty body
+
+    let resp = Response::builder()
+        .status(101)
+        .header("upgrade", "websocket")
+        .header("connection", "upgrade")
+        .header("sec-websocket-accept", accept_key)
+        .body(hypertranslate::StreamingBody::new(rx))
+        .unwrap();
+
+    Ok(resp)
 }
 
 /// Hash the config file and all referenced scripts into a single u64.
@@ -206,6 +347,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     io,
                     service_fn(move |req| handle_request(req, rt_handle.clone())),
                 )
+                .with_upgrades()
                 .await
             {
                 eprintln!("Error serving connection: {:?}", err);

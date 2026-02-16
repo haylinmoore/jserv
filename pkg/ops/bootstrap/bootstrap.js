@@ -495,11 +495,37 @@ Deno.stdout.writeSync = function (data) {
 };
 
 globalThis.kv = function (namespace) {
-  const { op_kv_get, op_kv_set, op_kv_delete, op_kv_list } = Deno.core.ops;
+  const {
+    op_kv_get,
+    op_kv_set,
+    op_kv_delete,
+    op_kv_list,
+    op_kv_watch,
+    op_kv_watch_next,
+    op_kv_watch_close,
+  } = Deno.core.ops;
   return {
     get: (key) => op_kv_get(namespace, key),
     set: (key, value) => op_kv_set(namespace, key, value),
     delete: (key) => op_kv_delete(namespace, key),
     list: (prefix) => op_kv_list(namespace, prefix),
+    watch(prefix) {
+      const rid = op_kv_watch(namespace, prefix || "");
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            async next() {
+              const change = await op_kv_watch_next(rid);
+              if (change === null) return { done: true };
+              return { value: change, done: false };
+            },
+            return() {
+              op_kv_watch_close(rid);
+              return { done: true };
+            },
+          };
+        },
+      };
+    },
   };
 };
