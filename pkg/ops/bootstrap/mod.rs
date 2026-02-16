@@ -10,16 +10,16 @@ use types;
 
 use crate::streaming::{BodyStreamResource, RequestBodyResource, RequestReceiver, RequestResource, RouteTable, StreamingResponse};
 
-#[op2(async)]
+#[op2]
 #[smi]
 pub async fn op_recv_request(
     state: Rc<RefCell<OpState>>,
-) -> Result<u32, deno_core::error::AnyError> {
+) -> Result<u32, deno_error::JsErrorBox> {
     // Take the receiver out of OpState to avoid holding borrow across await
     let mut receiver = {
         let mut state = state.borrow_mut();
         state.try_take::<RequestReceiver>()
-            .ok_or_else(|| deno_core::error::generic_error("RequestReceiver missing from OpState"))?
+            .ok_or_else(|| deno_error::JsErrorBox::generic("RequestReceiver missing from OpState"))?
     };
 
     // Await next request from the channel
@@ -32,7 +32,7 @@ pub async fn op_recv_request(
     }
 
     let dispatched = dispatched
-        .ok_or_else(|| deno_core::error::generic_error("Request channel closed"))?;
+        .ok_or_else(|| deno_error::JsErrorBox::generic("Request channel closed"))?;
 
     // Wrap request + response_tx in a RequestResource, add to resource table
     let resource = RequestResource {
@@ -50,7 +50,7 @@ pub async fn op_recv_request(
 
 #[op2]
 pub fn op_get_request<'s>(
-    scope: &mut v8::HandleScope<'s>,
+    scope: &mut v8::PinScope<'s, '_>,
     state: &mut OpState,
     #[smi] rid: u32,
 ) -> v8::Local<'s, v8::Object> {
@@ -151,20 +151,21 @@ pub fn op_start_response(
     state.resource_table.add(body_resource)
 }
 
-#[op2(async)]
+#[op2]
 pub async fn op_send_body_chunk(
     state: Rc<RefCell<OpState>>,
     #[smi] rid: u32,
     #[buffer] chunk: JsBuffer,
-) -> Result<(), deno_core::error::AnyError> {
+) -> Result<(), deno_error::JsErrorBox> {
     let sender = {
         let state = state.borrow();
-        let resource = state.resource_table.get::<BodyStreamResource>(rid)?;
+        let resource = state.resource_table.get::<BodyStreamResource>(rid)
+            .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?;
         resource.sender.clone()
     };
 
     sender.send(Bytes::from(chunk.to_vec())).await
-        .map_err(|_| deno_core::error::generic_error("Body stream receiver dropped"))
+        .map_err(|_| deno_error::JsErrorBox::generic("Body stream receiver dropped"))
 }
 
 #[op2(fast)]
@@ -176,19 +177,20 @@ pub fn op_finish_body(
     let _ = state.resource_table.take_any(rid);
 }
 
-#[op2(async)]
+#[op2]
 #[serde]
 pub async fn op_read_request_body(
     state: Rc<RefCell<OpState>>,
     #[smi] rid: u32,
-) -> Result<Option<deno_core::ToJsBuffer>, deno_core::error::AnyError> {
+) -> Result<Option<deno_core::ToJsBuffer>, deno_error::JsErrorBox> {
     let resource = {
         let state = state.borrow();
-        state.resource_table.get::<RequestBodyResource>(rid)?
+        state.resource_table.get::<RequestBodyResource>(rid)
+            .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?
     };
 
     let mut receiver = resource.receiver.borrow_mut().take()
-        .ok_or_else(|| deno_core::error::generic_error("request body receiver already taken"))?;
+        .ok_or_else(|| deno_error::JsErrorBox::generic("request body receiver already taken"))?;
 
     let chunk = receiver.recv().await;
 
@@ -209,7 +211,7 @@ pub async fn op_read_request_body(
 }
 
 fn set_headers_object<'s>(
-    scope: &mut v8::HandleScope<'s>,
+    scope: &mut v8::PinScope<'s, '_>,
     obj: v8::Local<v8::Object>,
     headers: Vec<(String, String)>,
 ) {
@@ -228,7 +230,7 @@ fn set_headers_object<'s>(
 }
 
 fn set_obj_property_string<'s>(
-    scope: &mut v8::HandleScope<'s>,
+    scope: &mut v8::PinScope<'s, '_>,
     obj: v8::Local<v8::Object>,
     key: &str,
     value: &str,
@@ -241,9 +243,19 @@ fn set_obj_property_string<'s>(
     );
 }
 
+/// Stub for op expected by deno_net's 02_tls.js but not provided by any extension crate.
+#[op2]
+#[serde]
+pub fn op_tls_peer_certificate(
+    #[smi] _rid: u32,
+    _detailed: bool,
+) -> Result<serde_json::Value, deno_error::JsErrorBox> {
+    Err(deno_error::JsErrorBox::generic("TLS peer certificate not supported"))
+}
+
 extension!(
     bootstrap,
-    ops = [op_recv_request, op_get_request, op_match_route, op_start_response, op_send_body_chunk, op_finish_body, op_read_request_body],
+    ops = [op_recv_request, op_get_request, op_match_route, op_start_response, op_send_body_chunk, op_finish_body, op_read_request_body, op_tls_peer_certificate],
     esm_entry_point = "ext:bootstrap/bootstrap/bootstrap.js",
     esm = ["bootstrap/bootstrap.js"],
 );

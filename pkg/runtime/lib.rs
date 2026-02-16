@@ -1,18 +1,19 @@
 use anyhow::Error as AnyError;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Mutex;
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 use url::Url;
 use types;
-use deno_console;
 use deno_core::{ascii_str_include, JsRuntime, ModuleLoadResponse, ModuleLoader,
-                RequestedModuleType, ResolutionKind, RuntimeOptions};
+                ModuleLoadOptions, ModuleLoadReferrer, RuntimeOptions};
 use deno_crypto;
 use deno_fetch;
 use deno_net;
-use deno_url;
 use deno_web;
 use deno_webidl;
 use ops;
@@ -32,44 +33,23 @@ pub struct ReloadCommand {
     pub script_count: usize,
 }
 
-pub struct Permissions;
+#[derive(Debug)]
+struct AllowAllPermissionDescriptorParser;
 
-impl deno_fetch::FetchPermissions for Permissions {
-    fn check_net_url(&mut self, _url: &Url, _api_name: &str) -> Result<(), AnyError> {
-        Ok(())
-    }
-
-    fn check_read(&mut self, _p: &Path, _api_name: &str) -> Result<(), AnyError> {
-        Ok(())
-    }
-}
-
-impl deno_web::TimersPermission for Permissions {
-    fn allow_hrtime(&mut self) -> bool {
-        true
-    }
-}
-
-impl deno_net::NetPermissions for Permissions {
-    fn check_net<T: AsRef<str>>(
-        &mut self,
-        _host: &(T, Option<u16>),
-        _api_name: &str,
-    ) -> Result<(), deno_core::error::AnyError> {
-        Ok(())
-    }
-
-    fn check_read(&mut self, _p: &Path, _api_name: &str) -> Result<(), deno_core::error::AnyError> {
-        Ok(())
-    }
-
-    fn check_write(
-        &mut self,
-        _p: &Path,
-        _api_name: &str,
-    ) -> Result<(), deno_core::error::AnyError> {
-        Ok(())
-    }
+impl deno_permissions::PermissionDescriptorParser for AllowAllPermissionDescriptorParser {
+    fn parse_read_descriptor(&self, _: &str) -> Result<deno_permissions::ReadDescriptor, deno_permissions::PathResolveError> { unreachable!() }
+    fn parse_write_descriptor(&self, _: &str) -> Result<deno_permissions::WriteDescriptor, deno_permissions::PathResolveError> { unreachable!() }
+    fn parse_net_descriptor(&self, _: &str) -> Result<deno_permissions::NetDescriptor, deno_permissions::NetDescriptorParseError> { unreachable!() }
+    fn parse_import_descriptor(&self, _: &str) -> Result<deno_permissions::ImportDescriptor, deno_permissions::NetDescriptorParseError> { unreachable!() }
+    fn parse_env_descriptor(&self, _: &str) -> Result<deno_permissions::EnvDescriptor, deno_permissions::EnvDescriptorParseError> { unreachable!() }
+    fn parse_sys_descriptor(&self, _: &str) -> Result<deno_permissions::SysDescriptor, deno_permissions::SysDescriptorParseError> { unreachable!() }
+    fn parse_allow_run_descriptor(&self, _: &str) -> Result<deno_permissions::AllowRunDescriptorParseResult, deno_permissions::RunDescriptorParseError> { unreachable!() }
+    fn parse_deny_run_descriptor(&self, _: &str) -> Result<deno_permissions::DenyRunDescriptor, deno_permissions::PathResolveError> { unreachable!() }
+    fn parse_ffi_descriptor(&self, _: &str) -> Result<deno_permissions::FfiDescriptor, deno_permissions::PathResolveError> { unreachable!() }
+    fn parse_path_query<'a>(&self, _: Cow<'a, Path>) -> Result<deno_permissions::PathQueryDescriptor<'a>, deno_permissions::PathResolveError> { unreachable!() }
+    fn parse_special_file_descriptor<'a>(&self, _: deno_permissions::PathQueryDescriptor<'a>) -> Result<deno_permissions::SpecialFilePathQueryDescriptor<'a>, deno_permissions::PathResolveError> { unreachable!() }
+    fn parse_net_query(&self, _: &str) -> Result<deno_permissions::NetDescriptor, deno_permissions::NetDescriptorParseError> { unreachable!() }
+    fn parse_run_query<'a>(&self, _: &'a str) -> Result<deno_permissions::RunQueryDescriptor<'a>, deno_permissions::RunDescriptorParseError> { unreachable!() }
 }
 
 /// Minimal module loader that resolves `ttoef:` URLs for dynamic `import()`.
@@ -83,26 +63,23 @@ impl ModuleLoader for TtoefModuleLoader {
         &self,
         specifier: &str,
         _referrer: &str,
-        _kind: ResolutionKind,
-    ) -> Result<deno_core::ModuleSpecifier, deno_core::error::AnyError> {
+        _kind: deno_core::ResolutionKind,
+    ) -> Result<deno_core::ModuleSpecifier, deno_error::JsErrorBox> {
         if specifier.starts_with("ttoef:") {
-            Ok(Url::parse(specifier)?)
+            Ok(Url::parse(specifier).map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?)
         } else {
-            Err(anyhow::anyhow!("Cannot resolve module: {}", specifier))
+            Err(deno_error::JsErrorBox::generic(format!("Cannot resolve module: {}", specifier)))
         }
     }
 
     fn load(
         &self,
         specifier: &deno_core::ModuleSpecifier,
-        _maybe_referrer: Option<&deno_core::ModuleSpecifier>,
-        _is_dyn_import: bool,
-        _requested_module_type: RequestedModuleType,
+        _maybe_referrer: Option<&ModuleLoadReferrer>,
+        _options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
-        // All modules should be pre-loaded; this only fires for uncached modules
-        ModuleLoadResponse::Sync(Err(anyhow::anyhow!(
-            "Module not pre-loaded: {}",
-            specifier
+        ModuleLoadResponse::Sync(Err(deno_error::JsErrorBox::generic(
+            format!("Module not pre-loaded: {}", specifier)
         )))
     }
 }
@@ -129,19 +106,26 @@ fn build_extensions() -> Vec<deno_core::Extension> {
     };
 
     vec![
-        deno_webidl::deno_webidl::init_ops_and_esm(),
-        deno_url::deno_url::init_ops_and_esm(),
-        deno_console::deno_console::init_ops_and_esm(),
-        deno_web::deno_web::init_ops_and_esm::<Permissions>(
+        deno_webidl::deno_webidl::init(),
+        deno_web::deno_web::init(
             Arc::new(deno_web::BlobStore::default()),
             None,
+            deno_web::InMemoryBroadcastChannel::default(),
         ),
-        deno_net::deno_net::init_ops_and_esm::<Permissions>(None, None),
-        deno_fetch::deno_fetch::init_ops_and_esm::<Permissions>(fetch_options),
-        deno_crypto::deno_crypto::init_ops_and_esm(None),
-        ops::bootstrap::bootstrap::init_ops_and_esm(),
-        ops::kv::kv::init_ops_and_esm(),
+        ops::stubs::deno_telemetry::init(),
+        deno_net::deno_net::init(None, None),
+        deno_fetch::deno_fetch::init(fetch_options),
+        deno_crypto::deno_crypto::init(None),
+        ops::bootstrap::bootstrap::init(),
+        ops::kv::kv::init(),
     ]
+}
+
+fn setup_permissions(runtime: &mut JsRuntime) {
+    let perms = deno_permissions::PermissionsContainer::allow_all(
+        Arc::new(AllowAllPermissionDescriptorParser),
+    );
+    runtime.op_state().borrow_mut().put(perms);
 }
 
 /// Handle to a running JS isolate. Clone + Send -- usable from any thread.
@@ -285,7 +269,7 @@ async fn run_isolate(
         ..Default::default()
     });
 
-    runtime.op_state().borrow_mut().put(Permissions {});
+    setup_permissions(&mut runtime);
     runtime.op_state().borrow_mut().put(RequestReceiver(request_rx));
 
     // Load the user module (defines serve(), no TLA with custom async ops)
@@ -327,7 +311,7 @@ async fn run_isolate_with_config(
         ..Default::default()
     });
 
-    runtime.op_state().borrow_mut().put(Permissions {});
+    setup_permissions(&mut runtime);
     runtime.op_state().borrow_mut().put(RequestReceiver(request_rx));
     runtime.op_state().borrow_mut().put(route_table);
     let kv_manager = ops::kv::KvManager::new(namespaces)?;

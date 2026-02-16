@@ -9,6 +9,6 @@ members = [
 ]
 
 [workspace.dependencies]
-deno_core = "0.307.0"
+deno_core = "0.385.0"
 tokio = "1.36.0"
 anyhow = "1.0.89"

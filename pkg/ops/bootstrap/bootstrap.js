@@ -1,5 +1,5 @@
-import * as url from "ext:deno_url/00_url.js";
-import "ext:deno_url/01_urlpattern.js";
+import * as url from "ext:deno_web/00_url.js";
+import "ext:deno_web/01_urlpattern.js";
 
 import * as infra from "ext:deno_web/00_infra.js";
 import * as DOMException from "ext:deno_web/01_dom_exception.js";
@@ -19,6 +19,7 @@ import * as messagePort from "ext:deno_web/13_message_port.js";
 import * as compression from "ext:deno_web/14_compression.js";
 import * as performance from "ext:deno_web/15_performance.js";
 import * as imageData from "ext:deno_web/16_image_data.js";
+import "ext:deno_web/01_broadcast_channel.js";
 
 import "ext:deno_net/01_net.js";
 import "ext:deno_net/02_tls.js";
@@ -32,7 +33,7 @@ import * as eventSource from "ext:deno_fetch/27_eventsource.js";
 
 import * as crypto from "ext:deno_crypto/00_crypto.js";
 
-import * as console from "ext:deno_console/01_console.js";
+import * as console from "ext:deno_web/01_console.js";
 
 Object.defineProperty(globalThis, "console", {
   value: new console.Console((msg, level) => {

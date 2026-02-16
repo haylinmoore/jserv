@@ -10,6 +10,7 @@ path = "lib.rs"
 [dependencies]
 anyhow.workspace = true
 deno_core.workspace = true
+deno_error = "0.7.1"
 tokio = { workspace = true, features = ["sync"] }
 bytes = "1.7.2"
 serde = { version = "1", features = ["derive"] }
