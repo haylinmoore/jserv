@@ -1,5 +1,5 @@
 [package]
-name = "http-simple"
+name = "ttoef-http"
 version = "0.1.0"
 edition = "2021"
 
