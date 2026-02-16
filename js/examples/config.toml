@@ -1,0 +1,16 @@
+listen = "127.0.0.1:3000"
+
+[[routes]]
+host = "proxy.localhost"
+script = "proxy.js"
+
+[[routes]]
+host = "hello.localhost"
+script = "hello.js"
+
+[[routes]]
+host = "count.localhost"
+script = "count.js"
+
+[[routes]]
+script = "hello.js"

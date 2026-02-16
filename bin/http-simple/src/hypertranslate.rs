@@ -22,7 +22,17 @@ pub async fn translate_hyper_request(
     }
 
     let path = req.uri().path().to_string();
-    let host: String = "localhost".to_string();
+    let host = req.headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .or_else(|| req.uri().host().map(|h| {
+            match req.uri().port() {
+                Some(port) => format!("{}:{}", h, port),
+                None => h.to_string(),
+            }
+        }))
+        .unwrap_or_else(|| "localhost".to_string());
     let method = req.method().to_string();
     let body = req.into_body().collect().await?.to_bytes().into();
 

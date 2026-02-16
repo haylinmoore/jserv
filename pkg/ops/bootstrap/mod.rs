@@ -8,7 +8,7 @@ use deno_core::v8;
 use serde::Deserialize;
 use types;
 
-use crate::streaming::{BodyStreamResource, RequestReceiver, RequestResource, StreamingResponse};
+use crate::streaming::{BodyStreamResource, RequestReceiver, RequestResource, RouteTable, StreamingResponse};
 
 #[op2(async)]
 #[smi]
@@ -70,13 +70,33 @@ pub fn op_get_request<'s>(
     set_obj_property_string(scope, obj, "method", &req.method);
     set_obj_property_string(scope, obj, "path", &req.path);
 
-    let headers = vec![
-        ("Content-Type".to_string(), "application/json".to_string()),
-    ];
-
-    set_headers_object(scope, obj, headers);
+    set_headers_object(scope, obj, req.headers);
 
     obj.into()
+}
+
+#[op2]
+#[string]
+pub fn op_match_route(
+    state: &mut OpState,
+    #[string] host: &str,
+    #[string] path: &str,
+) -> Option<String> {
+    if !state.has::<RouteTable>() {
+        return Some("ttoef:/user.js".to_string());
+    }
+    let table = state.borrow::<RouteTable>();
+    let hostname = host.split(':').next().unwrap_or(host);
+    for entry in &table.0 {
+        if let Some(ref h) = entry.host {
+            if h != hostname { continue; }
+        }
+        if let Some(ref p) = entry.path {
+            if !path.starts_with(p.as_str()) { continue; }
+        }
+        return Some(entry.module_url.clone());
+    }
+    None
 }
 
 #[derive(Deserialize)]
@@ -182,7 +202,7 @@ fn set_obj_property_string<'s>(
 
 extension!(
     bootstrap,
-    ops = [op_recv_request, op_get_request, op_start_response, op_send_body_chunk, op_finish_body],
+    ops = [op_recv_request, op_get_request, op_match_route, op_start_response, op_send_body_chunk, op_finish_body],
     esm_entry_point = "ext:bootstrap/bootstrap/bootstrap.js",
     esm = ["bootstrap/bootstrap.js"],
 );

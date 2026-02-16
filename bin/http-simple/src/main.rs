@@ -2,13 +2,28 @@ use std::convert::Infallible;
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
+use std::path::Path;
 
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::Response;
 use hyper_util::rt::TokioIo;
+use serde::Deserialize;
 use tokio::net::TcpListener;
 mod hypertranslate;
+
+#[derive(Deserialize)]
+struct Config {
+    listen: Option<String>,
+    routes: Vec<ConfigRoute>,
+}
+
+#[derive(Deserialize)]
+struct ConfigRoute {
+    host: Option<String>,
+    path: Option<String>,
+    script: String,
+}
 
 async fn handle_request(
     req: hyper::Request<hyper::body::Incoming>,
@@ -52,29 +67,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<String> = env::args().collect();
 
     if args.len() < 2 {
-        eprintln!("Usage: <program> <path-to-js-file>");
+        eprintln!("Usage: <program> <path-to-js-or-toml>");
         std::process::exit(1);
     }
 
     let file_path = &args[1];
 
-    let script_content = match fs::read_to_string(file_path) {
-        Ok(content) => content,
-        Err(err) => {
-            eprintln!("Error reading file {}: {}", file_path, err);
-            std::process::exit(1);
-        }
+    let (rt_handle, listen_addr) = if file_path.ends_with(".toml") {
+        let config_str = fs::read_to_string(file_path)
+            .unwrap_or_else(|e| {
+                eprintln!("Error reading config {}: {}", file_path, e);
+                std::process::exit(1);
+            });
+        let config: Config = toml::from_str(&config_str)
+            .unwrap_or_else(|e| {
+                eprintln!("Error parsing config {}: {}", file_path, e);
+                std::process::exit(1);
+            });
+        let listen = config.listen.unwrap_or_else(|| "127.0.0.1:3000".into());
+
+        // Resolve script paths relative to config file directory
+        let config_dir = Path::new(file_path).parent().unwrap_or(Path::new("."));
+        let routes: Vec<runtime::RouteConfig> = config.routes.into_iter().map(|r| {
+            runtime::RouteConfig {
+                host: r.host,
+                path: r.path,
+                script_path: config_dir.join(&r.script).to_string_lossy().into(),
+            }
+        }).collect();
+
+        (runtime::create_with_config(routes, 64).unwrap(), listen)
+    } else {
+        let script = fs::read_to_string(file_path)
+            .unwrap_or_else(|e| {
+                eprintln!("Error reading file {}: {}", file_path, e);
+                std::process::exit(1);
+            });
+        (runtime::create(script, 64).unwrap(), "127.0.0.1:3000".into())
     };
 
-    let rt_handle = runtime::create(script_content, 64).unwrap();
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+    let addr: SocketAddr = listen_addr.parse()?;
 
     let listener = TcpListener::bind(addr).await?;
     println!("Listening on http://{}", addr);
 
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                eprintln!("Accept error: {}", e);
+                continue;
+            }
+        };
         let rt_handle = rt_handle.clone();
 
         let io = TokioIo::new(stream);

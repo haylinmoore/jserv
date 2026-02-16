@@ -17,6 +17,16 @@ pub struct DispatchedRequest {
 /// Stored in OpState (one per runtime). op_recv_request reads from this.
 pub struct RequestReceiver(pub mpsc::Receiver<DispatchedRequest>);
 
+/// Stored in OpState (one per runtime). op_match_route reads from this.
+/// If absent, single-script mode is assumed.
+pub struct RouteTable(pub Vec<RouteEntry>);
+
+pub struct RouteEntry {
+    pub host: Option<String>,
+    pub path: Option<String>,
+    pub module_url: String,
+}
+
 /// Per-request state in the resource table (one per in-flight request).
 /// Uses RefCell<Option<T>> because resource_table.get() returns Rc<T>
 /// and we need to take fields out once.

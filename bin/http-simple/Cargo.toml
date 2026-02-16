@@ -13,3 +13,5 @@ http-body = "1"
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["full"] }
 bytes = "1.7.2"
+toml = "0.8"
+serde = { version = "1", features = ["derive"] }

@@ -1,10 +1,13 @@
 use anyhow::Error as AnyError;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::{path::Path, sync::Arc};
 use url::Url;
 use types;
 use deno_console;
-use deno_core::{ascii_str_include, JsRuntime, RuntimeOptions};
+use deno_core::{ascii_str_include, JsRuntime, ModuleLoadResponse, ModuleLoader,
+                RequestedModuleType, ResolutionKind, RuntimeOptions};
 use deno_crypto;
 use deno_fetch;
 use deno_net;
@@ -12,7 +15,7 @@ use deno_url;
 use deno_web;
 use deno_webidl;
 use ops;
-use ops::streaming::{DispatchedRequest, RequestReceiver, StreamingResponse};
+use ops::streaming::{DispatchedRequest, RequestReceiver, RouteEntry, RouteTable, StreamingResponse};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
 
@@ -56,6 +59,41 @@ impl deno_net::NetPermissions for Permissions {
     }
 }
 
+/// Minimal module loader that resolves `ttoef:` URLs for dynamic `import()`.
+/// All modules are pre-loaded into V8's module map at startup via
+/// `load_side_es_module_from_code()`, so `load()` should never be called
+/// for modules that exist.
+struct TtoefModuleLoader;
+
+impl ModuleLoader for TtoefModuleLoader {
+    fn resolve(
+        &self,
+        specifier: &str,
+        _referrer: &str,
+        _kind: ResolutionKind,
+    ) -> Result<deno_core::ModuleSpecifier, deno_core::error::AnyError> {
+        if specifier.starts_with("ttoef:") {
+            Ok(Url::parse(specifier)?)
+        } else {
+            Err(anyhow::anyhow!("Cannot resolve module: {}", specifier))
+        }
+    }
+
+    fn load(
+        &self,
+        specifier: &deno_core::ModuleSpecifier,
+        _maybe_referrer: Option<&deno_core::ModuleSpecifier>,
+        _is_dyn_import: bool,
+        _requested_module_type: RequestedModuleType,
+    ) -> ModuleLoadResponse {
+        // All modules should be pre-loaded; this only fires for uncached modules
+        ModuleLoadResponse::Sync(Err(anyhow::anyhow!(
+            "Module not pre-loaded: {}",
+            specifier
+        )))
+    }
+}
+
 // Load and evaluate a side module (no top-level await with custom async ops)
 async fn load_side_module(
     runtime: &mut JsRuntime,
@@ -72,7 +110,27 @@ async fn load_side_module(
     Ok(())
 }
 
-/// Handle to a running JS isolate. Clone + Send — usable from any thread.
+fn build_extensions() -> Vec<deno_core::Extension> {
+    let fetch_options = deno_fetch::Options {
+        ..Default::default()
+    };
+
+    vec![
+        deno_webidl::deno_webidl::init_ops_and_esm(),
+        deno_url::deno_url::init_ops_and_esm(),
+        deno_console::deno_console::init_ops_and_esm(),
+        deno_web::deno_web::init_ops_and_esm::<Permissions>(
+            Arc::new(deno_web::BlobStore::default()),
+            None,
+        ),
+        deno_net::deno_net::init_ops_and_esm::<Permissions>(None, None),
+        deno_fetch::deno_fetch::init_ops_and_esm::<Permissions>(fetch_options),
+        deno_crypto::deno_crypto::init_ops_and_esm(None),
+        ops::bootstrap::bootstrap::init_ops_and_esm(),
+    ]
+}
+
+/// Handle to a running JS isolate. Clone + Send -- usable from any thread.
 #[derive(Clone)]
 pub struct RuntimeHandle {
     request_tx: mpsc::Sender<DispatchedRequest>,
@@ -125,32 +183,77 @@ pub fn create(user_script: String, request_buffer: usize) -> Result<RuntimeHandl
     })
 }
 
+/// Route configuration for config-based hosting.
+pub struct RouteConfig {
+    pub host: Option<String>,
+    pub path: Option<String>,
+    pub script_path: String,
+}
+
+/// Start a long-lived JS runtime with config-based routing.
+/// Each unique script is pre-loaded as a side module. The route table
+/// is stored in OpState for `op_match_route`.
+pub fn create_with_config(
+    routes: Vec<RouteConfig>,
+    request_buffer: usize,
+) -> Result<RuntimeHandle, AnyError> {
+    // Read all unique scripts from disk (before spawning thread)
+    let mut unique_scripts: Vec<(String, String)> = vec![];
+    let mut script_map: HashMap<String, String> = HashMap::new();
+
+    for route in &routes {
+        if !script_map.contains_key(&route.script_path) {
+            let code = std::fs::read_to_string(&route.script_path)
+                .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", route.script_path, e))?;
+            let module_url = format!("ttoef:/site/{}", unique_scripts.len());
+            unique_scripts.push((module_url.clone(), code));
+            script_map.insert(route.script_path.clone(), module_url);
+        }
+    }
+
+    // Build route table for OpState
+    let route_table = RouteTable(routes.iter().map(|r| {
+        RouteEntry {
+            host: r.host.clone(),
+            path: r.path.clone(),
+            module_url: script_map[&r.script_path].clone(),
+        }
+    }).collect());
+
+    let (request_tx, request_rx) = mpsc::channel(request_buffer);
+
+    let join_handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            if let Err(e) = run_isolate_with_config(
+                unique_scripts, route_table, request_rx
+            ).await {
+                eprintln!("Runtime error: {}", e);
+            }
+        }));
+    });
+
+    Ok(RuntimeHandle {
+        request_tx,
+        thread_handle: Arc::new(Mutex::new(Some(join_handle))),
+    })
+}
+
 /// Internal: run the JS isolate with the given request receiver.
 async fn run_isolate(
     user_script: String,
     request_rx: mpsc::Receiver<DispatchedRequest>,
 ) -> Result<(), AnyError> {
-    let fetch_options = deno_fetch::Options {
-        ..Default::default()
-    };
-
-    let extensions = vec![
-        deno_webidl::deno_webidl::init_ops_and_esm(),
-        deno_url::deno_url::init_ops_and_esm(),
-        deno_console::deno_console::init_ops_and_esm(),
-        deno_web::deno_web::init_ops_and_esm::<Permissions>(
-            Arc::new(deno_web::BlobStore::default()),
-            None,
-        ),
-        deno_net::deno_net::init_ops_and_esm::<Permissions>(None, None),
-        deno_fetch::deno_fetch::init_ops_and_esm::<Permissions>(fetch_options),
-        deno_crypto::deno_crypto::init_ops_and_esm(None),
-        ops::bootstrap::bootstrap::init_ops_and_esm(),
-    ];
+    let extensions = build_extensions();
 
     let mut runtime = JsRuntime::new(RuntimeOptions {
-        module_loader: None,
-        extensions: extensions,
+        module_loader: Some(Rc::new(TtoefModuleLoader)),
+        extensions,
         ..Default::default()
     });
 
@@ -162,7 +265,7 @@ async fn run_isolate(
 
     // Load the main runner module. It has top-level await that uses our custom
     // async ops (op_send_body_chunk), so we must start evaluation and then drive
-    // the event loop separately — mod_evaluate alone won't resolve custom async ops.
+    // the event loop separately -- mod_evaluate alone won't resolve custom async ops.
     let main_script = ascii_str_include!("../../js/runner.js");
     let modurl = Url::parse("ttoef:/main.js")?;
     let mod_id = runtime
@@ -175,6 +278,43 @@ async fn run_isolate(
     runtime.run_event_loop(Default::default()).await?;
 
     // Module should be settled now
+    eval_future.await?;
+
+    Ok(())
+}
+
+/// Internal: run the JS isolate with config-based routing.
+async fn run_isolate_with_config(
+    scripts: Vec<(String, String)>,
+    route_table: RouteTable,
+    request_rx: mpsc::Receiver<DispatchedRequest>,
+) -> Result<(), AnyError> {
+    let extensions = build_extensions();
+
+    let mut runtime = JsRuntime::new(RuntimeOptions {
+        module_loader: Some(Rc::new(TtoefModuleLoader)),
+        extensions,
+        ..Default::default()
+    });
+
+    runtime.op_state().borrow_mut().put(Permissions {});
+    runtime.op_state().borrow_mut().put(RequestReceiver(request_rx));
+    runtime.op_state().borrow_mut().put(route_table);
+
+    // Load all site scripts as side modules
+    for (module_url, code) in scripts {
+        load_side_module(&mut runtime, &module_url, code).await?;
+    }
+
+    // Load runner.js + run event loop
+    let main_script = ascii_str_include!("../../js/runner.js");
+    let modurl = Url::parse("ttoef:/main.js")?;
+    let mod_id = runtime
+        .load_side_es_module_from_code(&modurl, main_script.to_string())
+        .await?;
+
+    let eval_future = runtime.mod_evaluate(mod_id);
+    runtime.run_event_loop(Default::default()).await?;
     eval_future.await?;
 
     Ok(())
