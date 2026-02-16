@@ -118,6 +118,7 @@ fn build_extensions() -> Vec<deno_core::Extension> {
         deno_crypto::deno_crypto::init(None),
         ops::bootstrap::bootstrap::init(),
         ops::kv::kv::init(),
+        ops::image::image_ops::init(),
     ]
 }
 

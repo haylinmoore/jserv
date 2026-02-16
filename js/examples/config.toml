@@ -2,6 +2,7 @@ listen = "127.0.0.1:3000"
 
 [namespaces]
 count = "./data/count.redb"
+badge = "./data/badge.redb"
 
 [[routes]]
 host = "proxy.localhost"
@@ -22,6 +23,10 @@ script = "sleep.js"
 [[routes]]
 host = "kvexplorer.localhost"
 script = "kvexplorer.js"
+
+[[routes]]
+host = "badge.localhost"
+script = "badge.js"
 
 [[routes]]
 script = "hello.js"
