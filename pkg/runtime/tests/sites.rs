@@ -70,7 +70,7 @@ async fn config_based_routing() {
         },
     ];
 
-    let handle = runtime::create_with_config(routes, 32).unwrap();
+    let (handle, _reload_tx) = runtime::create_with_config(routes, 32).unwrap();
 
     // host_based_routing: example.com
     {

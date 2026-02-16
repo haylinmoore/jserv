@@ -1,5 +1,6 @@
 use anyhow::Error as AnyError;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::{path::Path, sync::Arc};
@@ -18,6 +19,18 @@ use ops;
 use ops::streaming::{DispatchedRequest, RequestReceiver, RouteEntry, RouteTable, StreamingResponse};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
+
+fn hash_content(content: &str) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
+}
+
+pub struct ReloadCommand {
+    pub scripts: Vec<(String, String)>,
+    pub route_table: RouteTable,
+    pub script_count: usize,
+}
 
 pub struct Permissions;
 
@@ -190,14 +203,9 @@ pub struct RouteConfig {
     pub script_path: String,
 }
 
-/// Start a long-lived JS runtime with config-based routing.
-/// Each unique script is pre-loaded as a side module. The route table
-/// is stored in OpState for `op_match_route`.
-pub fn create_with_config(
-    routes: Vec<RouteConfig>,
-    request_buffer: usize,
-) -> Result<RuntimeHandle, AnyError> {
-    // Read all unique scripts from disk (before spawning thread)
+/// Read scripts from disk, hash them, and build a `ReloadCommand`.
+/// Used both for initial load and for hot-reload.
+pub fn build_reload(routes: Vec<RouteConfig>) -> Result<ReloadCommand, AnyError> {
     let mut unique_scripts: Vec<(String, String)> = vec![];
     let mut script_map: HashMap<String, String> = HashMap::new();
 
@@ -205,13 +213,12 @@ pub fn create_with_config(
         if !script_map.contains_key(&route.script_path) {
             let code = std::fs::read_to_string(&route.script_path)
                 .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", route.script_path, e))?;
-            let module_url = format!("ttoef:/site/{}", unique_scripts.len());
+            let module_url = format!("ttoef:/site/{}", hash_content(&code));
             unique_scripts.push((module_url.clone(), code));
             script_map.insert(route.script_path.clone(), module_url);
         }
     }
 
-    // Build route table for OpState
     let route_table = RouteTable(routes.iter().map(|r| {
         RouteEntry {
             host: r.host.clone(),
@@ -220,7 +227,26 @@ pub fn create_with_config(
         }
     }).collect());
 
+    let script_count = unique_scripts.len();
+    Ok(ReloadCommand {
+        scripts: unique_scripts,
+        route_table,
+        script_count,
+    })
+}
+
+/// Start a long-lived JS runtime with config-based routing.
+/// Each unique script is pre-loaded as a side module. The route table
+/// is stored in OpState for `op_match_route`.
+/// Returns a `RuntimeHandle` and a `Sender` for hot-reloading config.
+pub fn create_with_config(
+    routes: Vec<RouteConfig>,
+    request_buffer: usize,
+) -> Result<(RuntimeHandle, mpsc::Sender<ReloadCommand>), AnyError> {
+    let reload = build_reload(routes)?;
+
     let (request_tx, request_rx) = mpsc::channel(request_buffer);
+    let (reload_tx, reload_rx) = mpsc::channel::<ReloadCommand>(1);
 
     let join_handle = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -231,17 +257,17 @@ pub fn create_with_config(
         let local = LocalSet::new();
         rt.block_on(local.run_until(async {
             if let Err(e) = run_isolate_with_config(
-                unique_scripts, route_table, request_rx
+                reload.scripts, reload.route_table, request_rx, reload_rx
             ).await {
                 eprintln!("Runtime error: {}", e);
             }
         }));
     });
 
-    Ok(RuntimeHandle {
+    Ok((RuntimeHandle {
         request_tx,
         thread_handle: Arc::new(Mutex::new(Some(join_handle))),
-    })
+    }, reload_tx))
 }
 
 /// Internal: run the JS isolate with the given request receiver.
@@ -288,6 +314,7 @@ async fn run_isolate_with_config(
     scripts: Vec<(String, String)>,
     route_table: RouteTable,
     request_rx: mpsc::Receiver<DispatchedRequest>,
+    mut reload_rx: mpsc::Receiver<ReloadCommand>,
 ) -> Result<(), AnyError> {
     let extensions = build_extensions();
 
@@ -313,9 +340,28 @@ async fn run_isolate_with_config(
         .load_side_es_module_from_code(&modurl, main_script.to_string())
         .await?;
 
-    let eval_future = runtime.mod_evaluate(mod_id);
-    runtime.run_event_loop(Default::default()).await?;
-    eval_future.await?;
+    let _eval_future = runtime.mod_evaluate(mod_id);
+
+    // Event loop with hot-reload support.
+    // tokio::select! drops the losing future — for run_event_loop that just
+    // stops polling; pending ops stay in JsRuntime and resume on next call.
+    loop {
+        tokio::select! {
+            biased;
+            Some(reload) = reload_rx.recv() => {
+                for (url, code) in reload.scripts {
+                    load_side_module(&mut runtime, &url, code).await?;
+                }
+                let _ = runtime.op_state().borrow_mut().try_take::<RouteTable>();
+                runtime.op_state().borrow_mut().put(reload.route_table);
+                eprintln!("Config reloaded ({} scripts)", reload.script_count);
+            }
+            result = runtime.run_event_loop(Default::default()) => {
+                result?;
+                break;
+            }
+        }
+    }
 
     Ok(())
 }

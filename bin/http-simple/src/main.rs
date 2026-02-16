@@ -1,6 +1,8 @@
+use std::collections::hash_map::DefaultHasher;
 use std::convert::Infallible;
 use std::env;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::Path;
 
@@ -62,6 +64,69 @@ async fn handle_request(
     }
 }
 
+/// Hash the config file and all referenced scripts into a single u64.
+fn hash_config_and_scripts(config_path: &str) -> Option<(u64, Config)> {
+    let config_str = fs::read_to_string(config_path).ok()?;
+    let config: Config = toml::from_str(&config_str).ok()?;
+
+    let config_dir = Path::new(config_path).parent().unwrap_or(Path::new("."));
+    let mut hasher = DefaultHasher::new();
+    config_str.hash(&mut hasher);
+
+    for route in &config.routes {
+        let script_path = config_dir.join(&route.script);
+        let code = fs::read_to_string(&script_path).ok()?;
+        code.hash(&mut hasher);
+    }
+
+    Some((hasher.finish(), config))
+}
+
+/// Poll config + scripts every 15s and send ReloadCommand on change.
+async fn watch_config(
+    config_path: String,
+    reload_tx: tokio::sync::mpsc::Sender<runtime::ReloadCommand>,
+) {
+    let mut last_hash = hash_config_and_scripts(&config_path).map(|(h, _)| h);
+
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+
+        let Some((new_hash, config)) = hash_config_and_scripts(&config_path) else {
+            eprintln!("Warning: failed to read config for reload check");
+            continue;
+        };
+
+        if Some(new_hash) == last_hash {
+            continue;
+        }
+        last_hash = Some(new_hash);
+
+        eprintln!("Config changed, reloading...");
+
+        let config_dir = Path::new(&config_path).parent().unwrap_or(Path::new("."));
+        let routes: Vec<runtime::RouteConfig> = config.routes.into_iter().map(|r| {
+            runtime::RouteConfig {
+                host: r.host,
+                path: r.path,
+                script_path: config_dir.join(&r.script).to_string_lossy().into(),
+            }
+        }).collect();
+
+        match runtime::build_reload(routes) {
+            Ok(reload) => {
+                if reload_tx.send(reload).await.is_err() {
+                    eprintln!("Reload channel closed, stopping watcher");
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to build reload: {}", e);
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<String> = env::args().collect();
@@ -96,7 +161,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }).collect();
 
-        (runtime::create_with_config(routes, 64).unwrap(), listen)
+        let (handle, reload_tx) = runtime::create_with_config(routes, 64).unwrap();
+
+        // Spawn file watcher for hot-reload
+        let config_path = file_path.to_string();
+        tokio::spawn(async move {
+            watch_config(config_path, reload_tx).await;
+        });
+
+        (handle, listen)
     } else {
         let script = fs::read_to_string(file_path)
             .unwrap_or_else(|e| {
