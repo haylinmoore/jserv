@@ -18,6 +18,7 @@ use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use tokio::sync::{mpsc, oneshot};
@@ -31,6 +32,7 @@ fn hash_content(content: &str) -> String {
     format!("{:x}", hasher.finish())
 }
 
+#[derive(Clone)]
 pub struct ReloadCommand {
     pub scripts: Vec<(String, String)>,
     pub route_table: RouteTable,
@@ -322,6 +324,7 @@ pub fn create_with_config(
     namespaces: HashMap<String, String>,
     request_buffer: usize,
 ) -> Result<(RuntimeHandle, mpsc::Sender<ReloadCommand>), AnyError> {
+    let kv_manager = ops::kv::KvManager::new(namespaces)?;
     let reload = build_reload(routes)?;
 
     let (request_tx, request_rx) = mpsc::channel(request_buffer);
@@ -340,7 +343,7 @@ pub fn create_with_config(
                 reload.route_table,
                 request_rx,
                 reload_rx,
-                namespaces,
+                kv_manager,
             )
             .await
             {
@@ -356,6 +359,106 @@ pub fn create_with_config(
         },
         reload_tx,
     ))
+}
+
+/// Pool of N runtime isolates with round-robin request dispatch.
+pub struct RuntimePool {
+    handles: Vec<RuntimeHandle>,
+    reload_txs: Vec<mpsc::Sender<ReloadCommand>>,
+    next: AtomicUsize,
+}
+
+impl RuntimePool {
+    /// Wrap a single RuntimeHandle (for single-script .js mode).
+    pub fn from_handle(handle: RuntimeHandle) -> Self {
+        Self {
+            handles: vec![handle],
+            reload_txs: vec![],
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    /// Round-robin dispatch a request to the next isolate.
+    pub async fn dispatch(
+        &self,
+        req: types::Request,
+    ) -> Result<ops::streaming::StreamingResponse, AnyError> {
+        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.handles.len();
+        self.handles[idx].dispatch(req).await
+    }
+
+    /// Fan out a reload command to all isolates.
+    pub async fn send_reload(&self, reload: ReloadCommand) -> Result<(), AnyError> {
+        for tx in &self.reload_txs {
+            tx.send(reload.clone())
+                .await
+                .map_err(|_| anyhow::anyhow!("Reload channel closed"))?;
+        }
+        Ok(())
+    }
+
+    /// Shut down all isolates and wait for threads to finish.
+    pub fn join(self) {
+        for handle in self.handles {
+            handle.join();
+        }
+    }
+
+    /// Number of worker isolates in the pool.
+    pub fn len(&self) -> usize {
+        self.handles.len()
+    }
+}
+
+/// Create a pool of N isolates sharing a single KvManager.
+pub fn create_pool(
+    routes: Vec<RouteConfig>,
+    namespaces: HashMap<String, String>,
+    request_buffer: usize,
+    workers: usize,
+) -> Result<RuntimePool, AnyError> {
+    let kv_manager = ops::kv::KvManager::new(namespaces)?;
+    let reload = build_reload(routes)?;
+
+    let mut handles = Vec::with_capacity(workers);
+    let mut reload_txs = Vec::with_capacity(workers);
+
+    for _ in 0..workers {
+        let scripts = reload.scripts.clone();
+        let route_table = reload.route_table.clone();
+        let kv = kv_manager.clone();
+
+        let (request_tx, request_rx) = mpsc::channel(request_buffer);
+        let (reload_tx, reload_rx) = mpsc::channel::<ReloadCommand>(1);
+
+        let join_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            let local = LocalSet::new();
+            rt.block_on(local.run_until(async {
+                if let Err(e) =
+                    run_isolate_with_config(scripts, route_table, request_rx, reload_rx, kv).await
+                {
+                    eprintln!("Runtime error: {}", e);
+                }
+            }));
+        });
+
+        handles.push(RuntimeHandle {
+            request_tx,
+            thread_handle: Arc::new(Mutex::new(Some(join_handle))),
+        });
+        reload_txs.push(reload_tx);
+    }
+
+    Ok(RuntimePool {
+        handles,
+        reload_txs,
+        next: AtomicUsize::new(0),
+    })
 }
 
 /// Internal: run the JS isolate with the given request receiver.
@@ -406,7 +509,7 @@ async fn run_isolate_with_config(
     route_table: RouteTable,
     request_rx: mpsc::Receiver<DispatchedRequest>,
     mut reload_rx: mpsc::Receiver<ReloadCommand>,
-    namespaces: HashMap<String, String>,
+    kv_manager: ops::kv::KvManager,
 ) -> Result<(), AnyError> {
     let extensions = build_extensions();
 
@@ -422,7 +525,6 @@ async fn run_isolate_with_config(
         .borrow_mut()
         .put(RequestReceiver(request_rx));
     runtime.op_state().borrow_mut().put(route_table);
-    let kv_manager = ops::kv::KvManager::new(namespaces)?;
     runtime.op_state().borrow_mut().put(kv_manager);
 
     // Load all site scripts as side modules

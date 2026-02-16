@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use deno_core::{extension, op2, OpState};
 use redb::ReadableTable;
@@ -21,9 +22,10 @@ pub struct KvChange {
     pub value: Option<serde_json::Value>,
 }
 
+#[derive(Clone)]
 pub struct KvManager {
-    databases: HashMap<String, redb::Database>,
-    pub watchers: HashMap<String, broadcast::Sender<KvChange>>,
+    databases: Arc<HashMap<String, redb::Database>>,
+    pub watchers: Arc<HashMap<String, broadcast::Sender<KvChange>>>,
 }
 
 impl KvManager {
@@ -42,8 +44,8 @@ impl KvManager {
             databases.insert(name, db);
         }
         Ok(Self {
-            databases,
-            watchers,
+            databases: Arc::new(databases),
+            watchers: Arc::new(watchers),
         })
     }
 }

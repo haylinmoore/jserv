@@ -19,8 +19,10 @@ pub struct RequestReceiver(pub mpsc::Receiver<DispatchedRequest>);
 
 /// Stored in OpState (one per runtime). op_match_route reads from this.
 /// If absent, single-script mode is assumed.
+#[derive(Clone)]
 pub struct RouteTable(pub Vec<RouteEntry>);
 
+#[derive(Clone)]
 pub struct RouteEntry {
     pub host: Option<String>,
     pub path: Option<String>,
