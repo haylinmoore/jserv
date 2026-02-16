@@ -350,7 +350,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .with_upgrades()
                 .await
             {
-                eprintln!("Error serving connection: {:?}", err);
+                // IncompleteMessage = client disconnected mid-response (normal)
+                if !err.is_incomplete_message() {
+                    eprintln!("Error serving connection: {:?}", err);
+                }
             }
         });
     }

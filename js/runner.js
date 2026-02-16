@@ -136,7 +136,11 @@ async function handleRequest(reqRid) {
     }
     op_finish_body(bodyRid);
   } catch (e) {
-    console.error("Error handling request:", e?.message || String(e));
+    const msg = e?.message || String(e);
+    // Client disconnects are expected, don't log them
+    if (!msg.includes("Body stream receiver dropped")) {
+      console.error("Error handling request:", msg);
+    }
   }
 }
 
