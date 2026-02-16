@@ -20,4 +20,8 @@ host = "sleep.localhost"
 script = "sleep.js"
 
 [[routes]]
+host = "kvexplorer.localhost"
+script = "kvexplorer.js"
+
+[[routes]]
 script = "hello.js"

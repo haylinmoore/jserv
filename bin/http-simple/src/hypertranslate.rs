@@ -21,7 +21,9 @@ pub async fn translate_hyper_request(
         ));
     }
 
-    let path = req.uri().path().to_string();
+    let path = req.uri().path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
     let host = req.headers()
         .get("host")
         .and_then(|v| v.to_str().ok())
