@@ -7,10 +7,7 @@ pkgs.mkShell {
     rustfmt
     rust-analyzer
     clippy
-    gleam
     gnumake
-    nodePackages.npm
-    nodejs_22
   ];
 
   RUST_BACKTRACE = 1;

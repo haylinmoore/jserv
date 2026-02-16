@@ -20,3 +20,7 @@ deno_net = "0.160.0"
 deno_crypto = "0.182.0"
 ops = { path = "../ops" }
 types = { path = "../types" }
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }

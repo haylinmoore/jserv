@@ -22,6 +22,12 @@ impl Default for Request {
 }
 
 #[derive(Debug)]
+pub struct ResponseHead {
+    pub headers: Vec<(String, String)>,
+    pub status: u32,
+}
+
+#[derive(Debug)]
 pub struct Response {
     pub headers: Vec<(String, String)>,
     pub status: u32,

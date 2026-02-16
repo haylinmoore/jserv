@@ -1,6 +1,14 @@
-use deno_core::{op2, extension, OpState};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use bytes::Bytes;
+use deno_core::{op2, extension, JsBuffer, OpState};
 use deno_core::v8;
-use types::{self, Bytes};
+use serde::Deserialize;
+use types;
+
+use crate::streaming::{BodyStreamResource, ResponseHeadSender, StreamingResponse};
 
 #[op2]
 pub fn op_get_request<'s>(
@@ -31,91 +39,61 @@ pub fn op_get_request<'s>(
     obj.into()
 }
 
-#[op2(fast)]
-pub fn op_put_body<'s> (
-    _scope: &mut v8::HandleScope<'s>,
-    state: &mut OpState,
-    body: v8::Local<v8::Uint8Array>,
-) -> () {
-    
-    let mut dest = vec![0; body.byte_length()];
-    let _ = body.copy_contents(dest.as_mut_slice());
-
-    state.put(Bytes::from(dest));
-
-    ()
+#[derive(Deserialize)]
+pub struct StartResponseArgs {
+    pub status: u32,
+    pub headers: HashMap<String, String>,
 }
 
-#[op2(fast)]
-pub fn op_put_response<'s> (
-    scope: &mut v8::HandleScope<'s>,
+#[op2]
+#[smi]
+pub fn op_start_response(
     state: &mut OpState,
-    req: v8::Local<v8::Object>,
-) -> () {
+    #[serde] args: StartResponseArgs,
+) -> u32 {
+    let headers: Vec<(String, String)> = args.headers.into_iter().collect();
+    let head = types::ResponseHead { status: args.status, headers };
 
-    let body = state.try_take().unwrap_or(Bytes::from_static(b"No body passed from v8"));
+    let (body_tx, body_rx) = tokio::sync::mpsc::channel::<Bytes>(1);
 
-    let status = get_obj_property_i32(scope, req, "status");
-    let headers = from_headers_object(scope, req);
-
-    if status.is_none() || headers.is_none() {
-
-        let response = types::Response {
-            body: "Deformed response object sent from v8".into(),
-            status: 500,
-            headers: vec![],
-        };
-
-        state.put(response);
-        return ();
-    }
-
-    let response = types::Response {
-        body: body,
-        status: status.unwrap(),
-        headers: headers.unwrap(),
+    let streaming_resp = StreamingResponse {
+        head,
+        body: body_rx,
     };
 
-    state.put(response);
+    // Send head + body receiver via the oneshot
+    let sender = state.try_take::<ResponseHeadSender>()
+        .expect("ResponseHeadSender missing from OpState");
+    let _ = sender.0.send(streaming_resp);
 
-    ()
+    // Register the body sender as a resource so JS can reference it by rid
+    let resource = BodyStreamResource { sender: body_tx };
+    state.resource_table.add(resource)
 }
 
-fn from_headers_object<'s>(
-    scope: &mut v8::HandleScope<'s>,
-    obj: v8::Local<v8::Object>,
-) -> Option<Vec<(String, String)>> {
-    let headers_key = v8::String::new(scope, "headers").unwrap().into();
-    let headers_obj = obj.get(scope, headers_key);
-    if headers_obj.is_none() {
-        return None;
-    }
+#[op2(async)]
+pub async fn op_send_body_chunk(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: u32,
+    #[buffer] chunk: JsBuffer,
+) -> Result<(), deno_core::error::AnyError> {
+    let sender = {
+        let state = state.borrow();
+        let resource = state.resource_table.get::<BodyStreamResource>(rid)?;
+        resource.sender.clone()
+    };
 
-    let headers_obj = headers_obj.unwrap().to_object(scope);
-    if headers_obj.is_none() {
-        return None;
-    }
-    let headers_obj = headers_obj.unwrap();
-    let headers = headers_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default());
-    if headers.is_none() {
-        return None;
-    }
+    sender.send(Bytes::from(chunk.to_vec())).await
+        .map_err(|_| deno_core::error::generic_error("Body stream receiver dropped"))
+}
 
-    let headers = headers.unwrap();
-
-    let mut headers_vec = vec![];
-
-    for i in 0..headers.length() {
-        let key = headers.get_index(scope, i).unwrap().to_string(scope);
-        if key.is_none() {
-            continue;
-        }
-        let key = key.unwrap();
-        let value = headers_obj.get(scope, key.into()).unwrap().to_string(scope).unwrap().to_rust_string_lossy(scope);
-        headers_vec.push((key.to_rust_string_lossy(scope), value));
-    }
-
-    Some(headers_vec)
+#[op2(fast)]
+pub fn op_finish_body(
+    state: &mut OpState,
+    #[smi] rid: u32,
+) {
+    // Dropping the resource drops the sender, which closes the channel
+    let _ = state.resource_table.take_any(rid);
 }
 
 fn set_headers_object<'s>(
@@ -131,28 +109,10 @@ fn set_headers_object<'s>(
 
     let headers_key = v8::String::new(scope, "headers").unwrap().into();
 
-    obj.set(scope, 
+    obj.set(scope,
         headers_key,
         headers_obj.into()
     );
-}
-
-fn get_obj_property_i32<'s>(
-    scope: &mut v8::HandleScope<'s>,
-    obj: v8::Local<v8::Object>,
-    key: &str,
-) -> Option<u32> {
-    let key = v8::String::new(scope, key).unwrap().into();
-    let value = obj.get(scope, key);
-    if value.is_none() {
-        return None;
-    }
-    let value = value.unwrap().to_uint32(scope);
-    if value.is_none() {
-        return None;
-    }
-
-    Some(value.unwrap().value())
 }
 
 fn set_obj_property_string<'s>(
@@ -163,7 +123,7 @@ fn set_obj_property_string<'s>(
 ) {
     let s1 = v8::String::new(scope, key).unwrap().into();
     let s2 = v8::String::new(scope, value).unwrap().into();
-    obj.set(scope, 
+    obj.set(scope,
         s1,
         s2
     );
@@ -171,7 +131,7 @@ fn set_obj_property_string<'s>(
 
 extension!(
     bootstrap,
-    ops = [op_get_request, op_put_response, op_put_body],
+    ops = [op_get_request, op_start_response, op_send_body_chunk, op_finish_body],
     esm_entry_point = "ext:bootstrap/bootstrap/bootstrap.js",
     esm = ["bootstrap/bootstrap.js"],
 );

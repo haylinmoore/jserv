@@ -1,6 +1,13 @@
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use anyhow::Error as AnyError;
+use bytes::Bytes;
+use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use hyper::Request;
+use tokio::sync::mpsc;
 use types;
 
 pub async fn translate_hyper_request(
@@ -20,31 +27,36 @@ pub async fn translate_hyper_request(
     let body = req.into_body().collect().await?.to_bytes().into();
 
     Ok(types::Request {
-        headers: headers,
-        host: host,
-        path: path,
-        method: method,
-        body: body,
+        headers,
+        host,
+        path,
+        method,
+        body,
     })
 }
 
-pub async fn translate_to_hyper_response(
-    resp: types::Response,
-) -> Result<hyper::Response<http_body_util::Full<types::Bytes>>, AnyError> {
+pub struct StreamingBody {
+    receiver: mpsc::Receiver<Bytes>,
+}
 
-    let status = hyper::StatusCode::from_u16(resp.status as u16);
-
-    if status.is_err() {
-        return Err(AnyError::msg("Invalid status code"));
+impl StreamingBody {
+    pub fn new(receiver: mpsc::Receiver<Bytes>) -> Self {
+        Self { receiver }
     }
+}
 
-    let mut builder = hyper::Response::builder().status(status.unwrap());
+impl Body for StreamingBody {
+    type Data = Bytes;
+    type Error = Infallible;
 
-    for (key, value) in resp.headers {
-        builder = builder.header(key, value);
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.receiver.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
     }
-
-    let body = http_body_util::Full::new(resp.body);
-
-    Ok(builder.body(body).unwrap())
 }

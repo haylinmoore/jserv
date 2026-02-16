@@ -11,6 +11,7 @@ use deno_url;
 use deno_web;
 use deno_webidl;
 use ops;
+use tokio::sync::oneshot;
 
 pub struct Permissions;
 
@@ -52,8 +53,8 @@ impl deno_net::NetPermissions for Permissions {
     }
 }
 
-// Helper function to load and evaluate a module
-async fn load_and_run_module(
+// Load and evaluate a side module (no top-level await with custom async ops)
+async fn load_side_module(
     runtime: &mut JsRuntime,
     module_name: &str,
     module_code: String,
@@ -63,19 +64,16 @@ async fn load_and_run_module(
         .load_side_es_module_from_code(&modurl, module_code)
         .await?;
 
-    let result = runtime.mod_evaluate(mod_id).await;
-
-    if let Err(e) = result {
-        return Err(AnyError::from(e));
-    }
+    runtime.mod_evaluate(mod_id).await?;
 
     Ok(())
 }
 
 pub async fn run(
     req: types::Request,
-    user_script: String
-) -> Result<types::Response, AnyError> {
+    user_script: String,
+    response_tx: oneshot::Sender<ops::streaming::StreamingResponse>,
+) -> Result<(), AnyError> {
     let fetch_options = deno_fetch::Options {
         ..Default::default()
     };
@@ -102,27 +100,27 @@ pub async fn run(
 
     runtime.op_state().borrow_mut().put(Permissions {});
     runtime.op_state().borrow_mut().put(req);
-    
-    // Load and run the user.js module
-    load_and_run_module(&mut runtime, "ttoef:/user.js", user_script).await?;
+    runtime.op_state().borrow_mut().put(ops::streaming::ResponseHeadSender(response_tx));
 
-    // Main module that imports and runs the user.js main function
-    let main_script = ascii_str_include!("../../gleam/runner.bundle.js");
+    // Load the user module (defines serve(), no TLA with custom async ops)
+    load_side_module(&mut runtime, "ttoef:/user.js", user_script).await?;
 
-    // Load and run the main module
-    load_and_run_module(&mut runtime, "ttoef:/main.js", main_script.to_string()).await?;
+    // Load the main runner module. It has top-level await that uses our custom
+    // async ops (op_send_body_chunk), so we must start evaluation and then drive
+    // the event loop separately — mod_evaluate alone won't resolve custom async ops.
+    let main_script = ascii_str_include!("../../js/runner.js");
+    let modurl = Url::parse("ttoef:/main.js")?;
+    let mod_id = runtime
+        .load_side_es_module_from_code(&modurl, main_script.to_string())
+        .await?;
 
-    // Run the event loop
-    if let Err(e) = runtime.run_event_loop(Default::default()).await {
-        return Err(AnyError::from(e));
-    }
+    let eval_future = runtime.mod_evaluate(mod_id);
 
-    // Get the response from the runtime state
-    let resp = runtime.op_state().borrow_mut().try_take::<types::Response>();
+    // Drive the event loop, which resolves the module's TLA + our async ops
+    runtime.run_event_loop(Default::default()).await?;
 
-    if resp.is_none() {
-        return Err(AnyError::msg("No response found in runtime state"));
-    }
+    // Module should be settled now
+    eval_future.await?;
 
-    Ok(resp.unwrap())
+    Ok(())
 }
