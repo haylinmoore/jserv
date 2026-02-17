@@ -6,34 +6,43 @@ const {
   op_send_body_chunk,
   op_finish_body,
   op_read_request_body,
+  op_report_script_error,
 } = Deno.core.ops;
 
 const moduleCache = new Map();
 
-async function getModule(host, path) {
-  const module = op_match_route(host, path);
-  if (module === null || module === undefined) return null;
-  if (moduleCache.has(module)) return moduleCache.get(module);
-  const m = await import(module);
-  moduleCache.set(module, m);
+function scriptNameFromUrl(url) {
+  // Parse jserv:/script/{name}/{hash} -> name
+  const prefix = "jserv:/script/";
+  if (!url || !url.startsWith(prefix)) return null;
+  const rest = url.slice(prefix.length);
+  const slash = rest.indexOf("/");
+  return slash >= 0 ? rest.slice(0, slash) : rest;
+}
+
+async function getModule(moduleUrl) {
+  if (moduleUrl === null || moduleUrl === undefined) return null;
+  if (moduleCache.has(moduleUrl)) return moduleCache.get(moduleUrl);
+  const m = await import(moduleUrl);
+  moduleCache.set(moduleUrl, m);
   return m;
 }
 
-async function getHandler(host, path) {
-  const m = await getModule(host, path);
-  return m && m.serve ? m.serve : null;
-}
-
 async function handleRequest(reqRid) {
+  let scriptName = null;
   try {
     const raw = op_get_request(reqRid);
+
+    // Resolve module URL early so script name is available in catch blocks
+    const moduleUrl = op_match_route(raw.host, raw.path);
+    scriptName = scriptNameFromUrl(moduleUrl);
 
     // WebSocket upgrade path
     if (
       raw.headers["upgrade"] &&
       raw.headers["upgrade"].toLowerCase() === "websocket"
     ) {
-      const mod = await getModule(raw.host, raw.path);
+      const mod = await getModule(moduleUrl);
       if (!mod || !mod.serveWebSocket) {
         // No WS handler - activate outgoing channel and close
         const outRid = op_start_response(reqRid, { status: 101, headers: {} });
@@ -80,7 +89,9 @@ async function handleRequest(reqRid) {
       try {
         await mod.serveWebSocket(request, guardedStream);
       } catch (e) {
-        console.error("WS handler error:", e?.message || String(e));
+        const msg = e?.message || String(e);
+        console.error("WS handler error:", msg);
+        if (scriptName) op_report_script_error(scriptName, msg);
       } finally {
         guardedStream.close();
       }
@@ -88,7 +99,8 @@ async function handleRequest(reqRid) {
     }
 
     // Normal HTTP path
-    const handler = await getHandler(raw.host, raw.path);
+    const mod = await getModule(moduleUrl);
+    const handler = mod && mod.serve ? mod.serve : null;
     if (!handler) {
       const bodyRid = op_start_response(reqRid, { status: 404, headers: {} });
       await op_send_body_chunk(bodyRid, new TextEncoder().encode("Not Found"));
@@ -140,6 +152,7 @@ async function handleRequest(reqRid) {
     // Client disconnects are expected, don't log them
     if (!msg.includes("Body stream receiver dropped")) {
       console.error("Error handling request:", msg);
+      if (scriptName) op_report_script_error(scriptName, msg);
     }
   }
 }

@@ -8,12 +8,22 @@ use bytes::Bytes;
 use deno_core::v8;
 use deno_core::{extension, op2, JsBuffer, OpState};
 use serde::Deserialize;
+use tokio::sync::broadcast;
 use types;
 
 use crate::streaming::{
     BodyStreamResource, RequestBodyResource, RequestReceiver, RequestResource, StreamingResponse,
 };
 use crate::system_db::SystemDb;
+
+#[derive(Clone, Debug)]
+pub struct ScriptLogEntry {
+    pub script: String,
+    pub message: String,
+}
+
+/// Newtype so OpState can store it
+pub struct ErrorBroadcast(pub broadcast::Sender<ScriptLogEntry>);
 
 pub fn hash_content(content: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -108,7 +118,9 @@ pub fn op_match_route(
         return Some("jserv:/user.js".to_string());
     }
     let system_db = state.borrow::<Arc<SystemDb>>();
-    let routes = system_db.get_routes().ok()?;
+    let mut routes = system_db.get_routes().ok()?;
+    // Sort by specificity: routes with more constraints match first, catch-alls last
+    routes.sort_by_key(|r| (r.host.is_none() as u8, r.path.is_none() as u8));
     let hostname = host.split(':').next().unwrap_or(host);
     for route in &routes {
         if let Some(ref h) = route.host {
@@ -271,6 +283,17 @@ fn set_obj_property_string<'s>(
     obj.set(scope, s1, s2);
 }
 
+#[op2(fast)]
+fn op_report_script_error(state: &mut OpState, #[string] script: &str, #[string] message: &str) {
+    if state.has::<ErrorBroadcast>() {
+        let tx = state.borrow::<ErrorBroadcast>();
+        let _ = tx.0.send(ScriptLogEntry {
+            script: script.to_string(),
+            message: message.to_string(),
+        });
+    }
+}
+
 /// Stub for op expected by deno_net's 02_tls.js but not provided by any extension crate.
 #[op2]
 #[serde]
@@ -293,6 +316,7 @@ extension!(
         op_send_body_chunk,
         op_finish_body,
         op_read_request_body,
+        op_report_script_error,
         op_tls_peer_certificate
     ],
     esm_entry_point = "ext:bootstrap/bootstrap/bootstrap.js",

@@ -9,6 +9,7 @@ use deno_net;
 use deno_web;
 use deno_webidl;
 use ops;
+use ops::bootstrap::{ErrorBroadcast, ScriptLogEntry};
 use ops::streaming::{DispatchedRequest, RequestReceiver, StreamingResponse};
 use ops::system_db::SystemDb;
 use std::borrow::Cow;
@@ -332,12 +333,14 @@ pub fn create_pool(
     system_db: Arc<SystemDb>,
     request_buffer: usize,
     workers: usize,
+    error_tx: Option<tokio::sync::broadcast::Sender<ScriptLogEntry>>,
 ) -> Result<RuntimePool, AnyError> {
     let mut handles = Vec::with_capacity(workers);
 
     for _ in 0..workers {
         let kv = kv_manager.clone();
         let sdb = system_db.clone();
+        let etx = error_tx.clone();
 
         let (request_tx, request_rx) = mpsc::channel(request_buffer);
 
@@ -349,7 +352,7 @@ pub fn create_pool(
 
             let local = LocalSet::new();
             rt.block_on(local.run_until(async {
-                if let Err(e) = run_isolate_dynamic(request_rx, kv, sdb).await {
+                if let Err(e) = run_isolate_dynamic(request_rx, kv, sdb, etx).await {
                     eprintln!("Runtime error: {}", e);
                 }
             }));
@@ -416,6 +419,7 @@ async fn run_isolate_dynamic(
     request_rx: mpsc::Receiver<DispatchedRequest>,
     kv_manager: ops::kv::KvManager,
     system_db: Arc<SystemDb>,
+    error_tx: Option<tokio::sync::broadcast::Sender<ScriptLogEntry>>,
 ) -> Result<(), AnyError> {
     let extensions = build_extensions();
 
@@ -434,6 +438,9 @@ async fn run_isolate_dynamic(
         .put(RequestReceiver(request_rx));
     runtime.op_state().borrow_mut().put(kv_manager);
     runtime.op_state().borrow_mut().put(system_db);
+    if let Some(tx) = error_tx {
+        runtime.op_state().borrow_mut().put(ErrorBroadcast(tx));
+    }
 
     // Load runner.js — no user scripts pre-loaded
     let main_script = ascii_str_include!("../../js/runner.js");

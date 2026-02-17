@@ -11,6 +11,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::Response;
 use hyper_util::rt::TokioIo;
+use ops::bootstrap::ScriptLogEntry;
 use ops::kv::KvManager;
 use ops::system_db::SystemDb;
 use tokio::net::TcpListener;
@@ -25,6 +26,7 @@ struct AdminConfig {
     kv_manager: KvManager,
     token: Arc<String>,
     host: Arc<String>,
+    error_tx: tokio::sync::broadcast::Sender<ScriptLogEntry>,
 }
 
 fn request_hostname(req: &hyper::Request<hyper::body::Incoming>) -> &str {
@@ -45,8 +47,14 @@ async fn handle_request(
     // Admin intercept: match on hostname
     if let Some(ref admin) = admin {
         if request_hostname(&req) == admin.host.as_str() {
-            return admin::handle_admin(req, &admin.system_db, &admin.kv_manager, &admin.token)
-                .await;
+            return admin::handle_admin(
+                req,
+                &admin.system_db,
+                &admin.kv_manager,
+                &admin.token,
+                &admin.error_tx,
+            )
+            .await;
         }
     }
 
@@ -80,7 +88,10 @@ async fn handle_request(
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let _ = tx.send(bytes::Bytes::from("Error executing JS")).await;
             drop(tx);
-            Ok(Response::new(hypertranslate::StreamingBody::new(rx)))
+            Ok(Response::builder()
+                .status(500)
+                .body(hypertranslate::StreamingBody::new(rx))
+                .unwrap())
         }
     }
 }
@@ -212,12 +223,17 @@ async fn handle_websocket_upgrade(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("Failed to install rustls crypto provider");
+
     let args: Vec<String> = env::args().collect();
 
     // Parse flags
     let mut workers: usize = 1;
     let mut listen_addr = String::from("127.0.0.1:3000");
     let mut admin_token: Option<String> = None;
+    let mut admin_token_file: Option<String> = None;
     let mut admin_host = String::from("admin.localhost");
     let mut db_path: Option<PathBuf> = None;
     let mut positional = Vec::new();
@@ -256,6 +272,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
                 admin_token = Some(args[i].clone());
             }
+            "--admin-token-file" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--admin-token-file requires a file path");
+                    std::process::exit(1);
+                }
+                admin_token_file = Some(args[i].clone());
+            }
             "--admin-host" => {
                 i += 1;
                 if i >= args.len() {
@@ -279,70 +303,95 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         i += 1;
     }
 
-    // Determine mode
-    let (pool, admin): (Arc<runtime::RuntimePool>, Option<Arc<AdminConfig>>) = if let Some(
-        data_dir,
-    ) = db_path
-    {
-        // Dynamic mode: --db <dir>
-        let token = admin_token.unwrap_or_else(|| {
-            eprintln!("--admin-token is required in --db mode");
-            std::process::exit(1);
-        });
-
-        let system_db = Arc::new(
-            SystemDb::open(&data_dir.join("_system.redb")).unwrap_or_else(|e| {
-                eprintln!("Error opening system database: {}", e);
-                std::process::exit(1);
-            }),
+    // Resolve admin token from file if needed
+    if admin_token.is_some() && admin_token_file.is_some() {
+        eprintln!("Cannot use both --admin-token and --admin-token-file");
+        std::process::exit(1);
+    }
+    if let Some(path) = admin_token_file {
+        admin_token = Some(
+            fs::read_to_string(&path)
+                .unwrap_or_else(|e| {
+                    eprintln!("Error reading token file {}: {}", path, e);
+                    std::process::exit(1);
+                })
+                .trim()
+                .to_string(),
         );
+    }
 
-        let kv_manager = KvManager::new(data_dir).unwrap_or_else(|e| {
-            eprintln!("Error creating KV manager: {}", e);
-            std::process::exit(1);
-        });
+    // Determine mode
+    let (pool, admin): (Arc<runtime::RuntimePool>, Option<Arc<AdminConfig>>) =
+        if let Some(data_dir) = db_path {
+            // Dynamic mode: --db <dir>
+            let token = admin_token.unwrap_or_else(|| {
+                eprintln!("--admin-token is required in --db mode");
+                std::process::exit(1);
+            });
 
-        let pool = Arc::new(
-            runtime::create_pool(kv_manager.clone(), system_db.clone(), 64, workers)
+            let system_db = Arc::new(
+                SystemDb::open(&data_dir.join("_system.redb")).unwrap_or_else(|e| {
+                    eprintln!("Error opening system database: {}", e);
+                    std::process::exit(1);
+                }),
+            );
+
+            let kv_manager = KvManager::new(data_dir).unwrap_or_else(|e| {
+                eprintln!("Error creating KV manager: {}", e);
+                std::process::exit(1);
+            });
+
+            let (error_tx, _) = tokio::sync::broadcast::channel::<ScriptLogEntry>(128);
+
+            let pool = Arc::new(
+                runtime::create_pool(
+                    kv_manager.clone(),
+                    system_db.clone(),
+                    64,
+                    workers,
+                    Some(error_tx.clone()),
+                )
                 .unwrap_or_else(|e| {
                     eprintln!("Error creating runtime pool: {}", e);
                     std::process::exit(1);
                 }),
-        );
+            );
 
-        let admin = Arc::new(AdminConfig {
-            system_db,
-            kv_manager,
-            token: Arc::new(token),
-            host: Arc::new(admin_host.clone()),
-        });
+            let admin = Arc::new(AdminConfig {
+                system_db,
+                kv_manager,
+                token: Arc::new(token),
+                host: Arc::new(admin_host.clone()),
+                error_tx,
+            });
 
-        (pool, Some(admin))
-    } else if !positional.is_empty() {
-        // Single-file mode: jserv <script.js>
-        let file_path = &positional[0];
+            (pool, Some(admin))
+        } else if !positional.is_empty() {
+            // Single-file mode: jserv <script.js>
+            let file_path = &positional[0];
 
-        if workers > 1 {
-            eprintln!("--workers is only supported with --db mode");
+            if workers > 1 {
+                eprintln!("--workers is only supported with --db mode");
+                std::process::exit(1);
+            }
+
+            let script = fs::read_to_string(file_path).unwrap_or_else(|e| {
+                eprintln!("Error reading file {}: {}", file_path, e);
+                std::process::exit(1);
+            });
+
+            let handle = runtime::create(script, 64).unwrap_or_else(|e| {
+                eprintln!("Error creating runtime: {}", e);
+                std::process::exit(1);
+            });
+
+            (Arc::new(runtime::RuntimePool::from_handle(handle)), None)
+        } else {
+            eprintln!("Usage: jserv <script.js>");
+            eprintln!("       jserv --db <dir> --admin-token <token> | --admin-token-file <path>");
+            eprintln!("             [--listen addr] [--workers N] [--admin-host host]");
             std::process::exit(1);
-        }
-
-        let script = fs::read_to_string(file_path).unwrap_or_else(|e| {
-            eprintln!("Error reading file {}: {}", file_path, e);
-            std::process::exit(1);
-        });
-
-        let handle = runtime::create(script, 64).unwrap_or_else(|e| {
-            eprintln!("Error creating runtime: {}", e);
-            std::process::exit(1);
-        });
-
-        (Arc::new(runtime::RuntimePool::from_handle(handle)), None)
-    } else {
-        eprintln!("Usage: jserv <script.js>");
-        eprintln!("       jserv --db <dir> --admin-token <token> [--listen addr] [--workers N] [--admin-host host]");
-        std::process::exit(1);
-    };
+        };
 
     let addr: SocketAddr = listen_addr.parse()?;
 
@@ -361,12 +410,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("Listening on http://{}", addr);
     }
 
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
+
     loop {
-        let (stream, _) = match listener.accept().await {
-            Ok(conn) => conn,
-            Err(e) => {
-                eprintln!("Accept error: {}", e);
-                continue;
+        let stream = tokio::select! {
+            result = listener.accept() => match result {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    eprintln!("Accept error: {}", e);
+                    continue;
+                }
+            },
+            _ = &mut shutdown => {
+                eprintln!("Shutting down");
+                break;
             }
         };
         let pool = Arc::clone(&pool);
@@ -390,4 +448,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         });
     }
+
+    Ok(())
 }

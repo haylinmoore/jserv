@@ -2075,6 +2075,7 @@ dependencies = [
  "hyper-util",
  "ops",
  "runtime",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",

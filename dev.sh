@@ -27,14 +27,11 @@ import_scripts() {
   done
 
   echo "Setting routes..."
-  curl -s -X PUT -H "$H" -H "Content-Type: application/json" -d '[
-    {"host":"hello.localhost","script":"hello"},
-    {"host":"count.localhost","script":"count"},
-    {"host":"badge.localhost","script":"badge"},
-    {"host":"proxy.localhost","script":"proxy"},
-    {"host":"sleep.localhost","script":"sleep"},
-    {"script":"hello"}
-  ]' "$API/routes" > /dev/null
+  curl -s -X PUT -H "$H" -H "Content-Type: application/json" -d '[{"host":"hello.localhost"},{}]' "$API/scripts/hello/routes" > /dev/null
+  curl -s -X PUT -H "$H" -H "Content-Type: application/json" -d '[{"host":"count.localhost"}]' "$API/scripts/count/routes" > /dev/null
+  curl -s -X PUT -H "$H" -H "Content-Type: application/json" -d '[{"host":"badge.localhost"}]' "$API/scripts/badge/routes" > /dev/null
+  curl -s -X PUT -H "$H" -H "Content-Type: application/json" -d '[{"host":"proxy.localhost"}]' "$API/scripts/proxy/routes" > /dev/null
+  curl -s -X PUT -H "$H" -H "Content-Type: application/json" -d '[{"host":"sleep.localhost"}]' "$API/scripts/sleep/routes" > /dev/null
 }
 
 start_server() {
