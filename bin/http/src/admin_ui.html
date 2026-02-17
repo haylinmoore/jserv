@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jserv admin</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: system-ui, -apple-system, sans-serif; background: #0d1117; color: #c9d1d9; }
+.container { max-width: 960px; margin: 0 auto; padding: 16px; }
+h1 { font-size: 1.4em; margin-bottom: 12px; color: #58a6ff; }
+.tabs { display: flex; gap: 4px; margin-bottom: 16px; border-bottom: 1px solid #30363d; }
+.tab { padding: 8px 16px; cursor: pointer; border: none; background: none; color: #8b949e; font-size: 14px; border-bottom: 2px solid transparent; }
+.tab.active { color: #c9d1d9; border-bottom-color: #58a6ff; }
+.panel { display: none; }
+.panel.active { display: block; }
+.toolbar { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; }
+button { padding: 6px 12px; border: 1px solid #30363d; border-radius: 6px; background: #21262d; color: #c9d1d9; cursor: pointer; font-size: 13px; }
+button:hover { background: #30363d; }
+button.primary { background: #238636; border-color: #238636; }
+button.primary:hover { background: #2ea043; }
+button.danger { background: #da3633; border-color: #da3633; }
+button.danger:hover { background: #f85149; }
+input, select { padding: 6px 10px; border: 1px solid #30363d; border-radius: 6px; background: #0d1117; color: #c9d1d9; font-size: 13px; }
+textarea { width: 100%; min-height: 300px; padding: 10px; border: 1px solid #30363d; border-radius: 6px; background: #0d1117; color: #c9d1d9; font-family: 'SF Mono', Menlo, monospace; font-size: 13px; tab-size: 2; resize: vertical; }
+.list { border: 1px solid #30363d; border-radius: 6px; overflow: hidden; }
+.list-item { padding: 8px 12px; border-bottom: 1px solid #30363d; display: flex; justify-content: space-between; align-items: center; cursor: pointer; }
+.list-item:last-child { border-bottom: none; }
+.list-item:hover { background: #161b22; }
+.list-item.selected { background: #1f2937; }
+.status { padding: 4px 8px; font-size: 12px; border-radius: 4px; margin-bottom: 8px; }
+.status.ok { background: #1a3a2a; color: #3fb950; }
+.status.err { background: #3a1a1a; color: #f85149; }
+.auth-bar { margin-bottom: 16px; display: flex; gap: 8px; align-items: center; }
+.auth-bar label { font-size: 13px; color: #8b949e; }
+.auth-bar input { width: 200px; }
+#kv-layout { display: flex; gap: 16px; }
+#kv-layout .sidebar { width: 240px; flex-shrink: 0; }
+#kv-layout .content { flex: 1; min-width: 0; }
+.empty { color: #8b949e; font-style: italic; padding: 16px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="container">
+<h1>jserv admin</h1>
+
+<div class="auth-bar">
+  <label>Token:</label>
+  <input type="password" id="token" placeholder="admin token" value="">
+</div>
+
+<div class="tabs">
+  <button class="tab active" data-panel="scripts">Scripts</button>
+  <button class="tab" data-panel="routes">Routes</button>
+  <button class="tab" data-panel="kv">KV</button>
+</div>
+
+<!-- Scripts Panel -->
+<div class="panel active" id="scripts">
+  <div class="toolbar">
+    <button onclick="loadScripts()" class="primary">Refresh</button>
+    <button onclick="newScript()">New Script</button>
+  </div>
+  <div style="display:flex;gap:16px;">
+    <div style="width:200px;flex-shrink:0;">
+      <div class="list" id="script-list"></div>
+    </div>
+    <div style="flex:1;min-width:0;">
+      <div class="toolbar">
+        <strong id="script-name" style="flex:1"></strong>
+        <button onclick="saveScript()" class="primary" id="save-btn" style="display:none">Save</button>
+        <button onclick="deleteScript()" class="danger" id="delete-btn" style="display:none">Delete</button>
+      </div>
+      <textarea id="script-editor" style="display:none" spellcheck="false"></textarea>
+    </div>
+  </div>
+  <div id="script-status"></div>
+</div>
+
+<!-- Routes Panel -->
+<div class="panel" id="routes">
+  <div class="toolbar">
+    <button onclick="loadRoutes()" class="primary">Refresh</button>
+    <button onclick="saveRoutes()" class="primary">Save</button>
+  </div>
+  <textarea id="routes-editor" spellcheck="false" style="min-height:200px"></textarea>
+  <div id="routes-status"></div>
+</div>
+
+<!-- KV Panel -->
+<div class="panel" id="kv">
+  <div class="toolbar">
+    <button onclick="loadNamespaces()" class="primary">Refresh</button>
+  </div>
+  <div id="kv-layout">
+    <div class="sidebar">
+      <div style="margin-bottom:8px;font-size:13px;color:#8b949e;">Namespaces</div>
+      <div class="list" id="ns-list"></div>
+    </div>
+    <div class="content">
+      <div class="toolbar" id="kv-toolbar" style="display:none;">
+        <strong id="kv-ns-name"></strong>
+        <button onclick="newKvKey()">New Key</button>
+      </div>
+      <div class="list" id="kv-keys"></div>
+      <div id="kv-editor" style="display:none;margin-top:12px;">
+        <div class="toolbar">
+          <strong id="kv-key-name"></strong>
+          <button onclick="saveKvValue()" class="primary">Save</button>
+          <button onclick="deleteKvKey()" class="danger">Delete</button>
+        </div>
+        <textarea id="kv-value" style="min-height:80px"></textarea>
+      </div>
+      <div id="kv-status"></div>
+    </div>
+  </div>
+</div>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+
+function api(path, opts = {}) {
+  const token = $('#token').value;
+  const headers = { 'Authorization': 'Bearer ' + token, ...(opts.headers || {}) };
+  return fetch('/api/' + path, { ...opts, headers });
+}
+
+function showStatus(el, ok, msg) {
+  el.innerHTML = `<div class="status ${ok ? 'ok' : 'err'}">${msg}</div>`;
+  setTimeout(() => el.innerHTML = '', 3000);
+}
+
+// Tabs
+document.querySelectorAll('.tab').forEach(t => {
+  t.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+    document.querySelectorAll('.panel').forEach(x => x.classList.remove('active'));
+    t.classList.add('active');
+    $('#' + t.dataset.panel).classList.add('active');
+  });
+});
+
+// --- Scripts ---
+let currentScript = null;
+
+async function loadScripts() {
+  const res = await api('scripts');
+  const names = await res.json();
+  const list = $('#script-list');
+  if (names.length === 0) {
+    list.innerHTML = '<div class="empty">No scripts</div>';
+  } else {
+    list.innerHTML = names.map(n =>
+      `<div class="list-item${currentScript === n ? ' selected' : ''}" onclick="selectScript('${n}')">${n}</div>`
+    ).join('');
+  }
+}
+
+async function selectScript(name) {
+  currentScript = name;
+  const res = await api('scripts/' + name);
+  if (res.ok) {
+    const source = await res.text();
+    $('#script-name').textContent = name;
+    $('#script-editor').value = source;
+    $('#script-editor').style.display = '';
+    $('#save-btn').style.display = '';
+    $('#delete-btn').style.display = '';
+  }
+  loadScripts();
+}
+
+function newScript() {
+  const name = prompt('Script name:');
+  if (!name) return;
+  currentScript = name;
+  $('#script-name').textContent = name;
+  $('#script-editor').value = 'export function serve(request) {\n  return new Response("Hello from " + name + "!", { status: 200 });\n}\n';
+  $('#script-editor').style.display = '';
+  $('#save-btn').style.display = '';
+  $('#delete-btn').style.display = '';
+}
+
+async function saveScript() {
+  if (!currentScript) return;
+  const code = $('#script-editor').value;
+  const res = await api('scripts/' + currentScript, { method: 'PUT', body: code });
+  showStatus($('#script-status'), res.ok, res.ok ? 'Saved ' + currentScript : 'Error saving');
+  loadScripts();
+}
+
+async function deleteScript() {
+  if (!currentScript || !confirm('Delete ' + currentScript + '?')) return;
+  const res = await api('scripts/' + currentScript, { method: 'DELETE' });
+  showStatus($('#script-status'), res.ok, res.ok ? 'Deleted' : 'Error');
+  currentScript = null;
+  $('#script-editor').style.display = 'none';
+  $('#save-btn').style.display = 'none';
+  $('#delete-btn').style.display = 'none';
+  $('#script-name').textContent = '';
+  loadScripts();
+}
+
+// --- Routes ---
+async function loadRoutes() {
+  const res = await api('routes');
+  const routes = await res.json();
+  $('#routes-editor').value = JSON.stringify(routes, null, 2);
+}
+
+async function saveRoutes() {
+  try {
+    const routes = JSON.parse($('#routes-editor').value);
+    const res = await api('routes', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(routes),
+    });
+    showStatus($('#routes-status'), res.ok, res.ok ? 'Routes saved' : 'Error saving routes');
+  } catch (e) {
+    showStatus($('#routes-status'), false, 'Invalid JSON: ' + e.message);
+  }
+}
+
+// --- KV ---
+let currentNs = null;
+let currentKey = null;
+
+async function loadNamespaces() {
+  const res = await api('kv');
+  const ns = await res.json();
+  const list = $('#ns-list');
+  if (ns.length === 0) {
+    list.innerHTML = '<div class="empty">No namespaces</div>';
+  } else {
+    list.innerHTML = ns.map(n =>
+      `<div class="list-item${currentNs === n ? ' selected' : ''}" onclick="selectNs('${n}')">${n}</div>`
+    ).join('');
+  }
+}
+
+async function selectNs(ns) {
+  currentNs = ns;
+  currentKey = null;
+  $('#kv-ns-name').textContent = ns;
+  $('#kv-toolbar').style.display = '';
+  $('#kv-editor').style.display = 'none';
+  const res = await api('kv/' + ns + '/keys');
+  const keys = await res.json();
+  const list = $('#kv-keys');
+  if (keys.length === 0) {
+    list.innerHTML = '<div class="empty">No keys</div>';
+  } else {
+    list.innerHTML = keys.map(k =>
+      `<div class="list-item" onclick="selectKvKey('${k}')">${k}</div>`
+    ).join('');
+  }
+  loadNamespaces();
+}
+
+async function selectKvKey(key) {
+  currentKey = key;
+  const res = await api('kv/' + currentNs + '/get/' + key);
+  const val = await res.json();
+  $('#kv-key-name').textContent = key;
+  $('#kv-value').value = JSON.stringify(val, null, 2);
+  $('#kv-editor').style.display = '';
+}
+
+function newKvKey() {
+  const key = prompt('Key (dot-separated, e.g. user.name):');
+  if (!key) return;
+  currentKey = key;
+  $('#kv-key-name').textContent = key;
+  $('#kv-value').value = '';
+  $('#kv-editor').style.display = '';
+}
+
+async function saveKvValue() {
+  if (!currentNs || !currentKey) return;
+  let value;
+  try {
+    value = JSON.parse($('#kv-value').value);
+  } catch {
+    value = $('#kv-value').value;
+  }
+  const res = await api('kv/' + currentNs + '/set/' + currentKey, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ value }),
+  });
+  showStatus($('#kv-status'), res.ok, res.ok ? 'Saved' : 'Error');
+  selectNs(currentNs);
+}
+
+async function deleteKvKey() {
+  if (!currentNs || !currentKey || !confirm('Delete ' + currentKey + '?')) return;
+  const res = await api('kv/' + currentNs + '/' + currentKey, { method: 'DELETE' });
+  showStatus($('#kv-status'), res.ok, res.ok ? 'Deleted' : 'Error');
+  currentKey = null;
+  $('#kv-editor').style.display = 'none';
+  selectNs(currentNs);
+}
+
+// Initial load
+loadScripts();
+loadRoutes();
+loadNamespaces();
+</script>
+</body>
+</html>

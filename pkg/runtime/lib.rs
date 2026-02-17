@@ -1,7 +1,7 @@
 use anyhow::Error as AnyError;
 use deno_core::{
     ascii_str_include, JsRuntime, ModuleLoadOptions, ModuleLoadReferrer, ModuleLoadResponse,
-    ModuleLoader, RuntimeOptions,
+    ModuleLoader, ModuleSource, ModuleSourceCode, ModuleType, RuntimeOptions,
 };
 use deno_crypto;
 use deno_fetch;
@@ -9,13 +9,9 @@ use deno_net;
 use deno_web;
 use deno_webidl;
 use ops;
-use ops::streaming::{
-    DispatchedRequest, RequestReceiver, RouteEntry, RouteTable, StreamingResponse,
-};
+use ops::streaming::{DispatchedRequest, RequestReceiver, StreamingResponse};
+use ops::system_db::SystemDb;
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::fmt::Debug;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,19 +21,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
 use types;
 use url::Url;
-
-fn hash_content(content: &str) -> String {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    content.hash(&mut hasher);
-    format!("{:x}", hasher.finish())
-}
-
-#[derive(Clone)]
-pub struct ReloadCommand {
-    pub scripts: Vec<(String, String)>,
-    pub route_table: RouteTable,
-    pub script_count: usize,
-}
 
 #[derive(Debug)]
 struct AllowAllPermissionDescriptorParser;
@@ -130,11 +113,12 @@ impl deno_permissions::PermissionDescriptorParser for AllowAllPermissionDescript
     }
 }
 
-/// Minimal module loader that resolves `jserv:` URLs for dynamic `import()`.
-/// All modules are pre-loaded into V8's module map at startup via
-/// `load_side_es_module_from_code()`, so `load()` should never be called
-/// for modules that exist.
-struct JservModuleLoader;
+/// Module loader that resolves `jserv:` URLs.
+/// In dynamic mode (system_db is Some), it can load scripts from the database
+/// when V8 requests a module not already in cache.
+struct JservModuleLoader {
+    system_db: Option<Arc<SystemDb>>,
+}
 
 impl ModuleLoader for JservModuleLoader {
     fn resolve(
@@ -162,6 +146,38 @@ impl ModuleLoader for JservModuleLoader {
         _maybe_referrer: Option<&ModuleLoadReferrer>,
         _options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
+        let url = specifier.as_str();
+
+        // Handle jserv:/script/{name}/{hash} URLs
+        if let Some(system_db) = &self.system_db {
+            if let Some(rest) = url.strip_prefix("jserv:/script/") {
+                // Parse: name/hash
+                if let Some(slash_pos) = rest.find('/') {
+                    let name = &rest[..slash_pos];
+                    match system_db.get_script(name) {
+                        Ok(Some(source)) => {
+                            return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                                ModuleType::JavaScript,
+                                ModuleSourceCode::String(source.into()),
+                                specifier,
+                                None,
+                            )));
+                        }
+                        Ok(None) => {
+                            return ModuleLoadResponse::Sync(Err(deno_error::JsErrorBox::generic(
+                                format!("Script not found in database: {}", name),
+                            )));
+                        }
+                        Err(e) => {
+                            return ModuleLoadResponse::Sync(Err(deno_error::JsErrorBox::generic(
+                                format!("Error loading script {}: {}", name, e),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
         ModuleLoadResponse::Sync(Err(deno_error::JsErrorBox::generic(format!(
             "Module not pre-loaded: {}",
             specifier
@@ -249,7 +265,7 @@ impl RuntimeHandle {
     }
 }
 
-/// Start a long-lived JS runtime on a dedicated thread.
+/// Start a long-lived JS runtime on a dedicated thread (single-file mode).
 pub fn create(user_script: String, request_buffer: usize) -> Result<RuntimeHandle, AnyError> {
     let (request_tx, request_rx) = mpsc::channel(request_buffer);
 
@@ -273,98 +289,9 @@ pub fn create(user_script: String, request_buffer: usize) -> Result<RuntimeHandl
     })
 }
 
-/// Route configuration for config-based hosting.
-pub struct RouteConfig {
-    pub host: Option<String>,
-    pub path: Option<String>,
-    pub script_path: String,
-}
-
-/// Read scripts from disk, hash them, and build a `ReloadCommand`.
-/// Used both for initial load and for hot-reload.
-pub fn build_reload(routes: Vec<RouteConfig>) -> Result<ReloadCommand, AnyError> {
-    let mut unique_scripts: Vec<(String, String)> = vec![];
-    let mut script_map: HashMap<String, String> = HashMap::new();
-
-    for route in &routes {
-        if !script_map.contains_key(&route.script_path) {
-            let code = std::fs::read_to_string(&route.script_path)
-                .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", route.script_path, e))?;
-            let module_url = format!("jserv:/site/{}", hash_content(&code));
-            unique_scripts.push((module_url.clone(), code));
-            script_map.insert(route.script_path.clone(), module_url);
-        }
-    }
-
-    let route_table = RouteTable(
-        routes
-            .iter()
-            .map(|r| RouteEntry {
-                host: r.host.clone(),
-                path: r.path.clone(),
-                module_url: script_map[&r.script_path].clone(),
-            })
-            .collect(),
-    );
-
-    let script_count = unique_scripts.len();
-    Ok(ReloadCommand {
-        scripts: unique_scripts,
-        route_table,
-        script_count,
-    })
-}
-
-/// Start a long-lived JS runtime with config-based routing.
-/// Each unique script is pre-loaded as a side module. The route table
-/// is stored in OpState for `op_match_route`.
-/// Returns a `RuntimeHandle` and a `Sender` for hot-reloading config.
-pub fn create_with_config(
-    routes: Vec<RouteConfig>,
-    namespaces: HashMap<String, String>,
-    request_buffer: usize,
-) -> Result<(RuntimeHandle, mpsc::Sender<ReloadCommand>), AnyError> {
-    let kv_manager = ops::kv::KvManager::new(namespaces)?;
-    let reload = build_reload(routes)?;
-
-    let (request_tx, request_rx) = mpsc::channel(request_buffer);
-    let (reload_tx, reload_rx) = mpsc::channel::<ReloadCommand>(1);
-
-    let join_handle = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-
-        let local = LocalSet::new();
-        rt.block_on(local.run_until(async {
-            if let Err(e) = run_isolate_with_config(
-                reload.scripts,
-                reload.route_table,
-                request_rx,
-                reload_rx,
-                kv_manager,
-            )
-            .await
-            {
-                eprintln!("Runtime error: {}", e);
-            }
-        }));
-    });
-
-    Ok((
-        RuntimeHandle {
-            request_tx,
-            thread_handle: Arc::new(Mutex::new(Some(join_handle))),
-        },
-        reload_tx,
-    ))
-}
-
 /// Pool of N runtime isolates with round-robin request dispatch.
 pub struct RuntimePool {
     handles: Vec<RuntimeHandle>,
-    reload_txs: Vec<mpsc::Sender<ReloadCommand>>,
     next: AtomicUsize,
 }
 
@@ -373,7 +300,6 @@ impl RuntimePool {
     pub fn from_handle(handle: RuntimeHandle) -> Self {
         Self {
             handles: vec![handle],
-            reload_txs: vec![],
             next: AtomicUsize::new(0),
         }
     }
@@ -385,16 +311,6 @@ impl RuntimePool {
     ) -> Result<ops::streaming::StreamingResponse, AnyError> {
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.handles.len();
         self.handles[idx].dispatch(req).await
-    }
-
-    /// Fan out a reload command to all isolates.
-    pub async fn send_reload(&self, reload: ReloadCommand) -> Result<(), AnyError> {
-        for tx in &self.reload_txs {
-            tx.send(reload.clone())
-                .await
-                .map_err(|_| anyhow::anyhow!("Reload channel closed"))?;
-        }
-        Ok(())
     }
 
     /// Shut down all isolates and wait for threads to finish.
@@ -410,26 +326,20 @@ impl RuntimePool {
     }
 }
 
-/// Create a pool of N isolates sharing a single KvManager.
+/// Create a pool of N isolates for dynamic (DB-backed) mode.
 pub fn create_pool(
-    routes: Vec<RouteConfig>,
-    namespaces: HashMap<String, String>,
+    kv_manager: ops::kv::KvManager,
+    system_db: Arc<SystemDb>,
     request_buffer: usize,
     workers: usize,
 ) -> Result<RuntimePool, AnyError> {
-    let kv_manager = ops::kv::KvManager::new(namespaces)?;
-    let reload = build_reload(routes)?;
-
     let mut handles = Vec::with_capacity(workers);
-    let mut reload_txs = Vec::with_capacity(workers);
 
     for _ in 0..workers {
-        let scripts = reload.scripts.clone();
-        let route_table = reload.route_table.clone();
         let kv = kv_manager.clone();
+        let sdb = system_db.clone();
 
         let (request_tx, request_rx) = mpsc::channel(request_buffer);
-        let (reload_tx, reload_rx) = mpsc::channel::<ReloadCommand>(1);
 
         let join_handle = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -439,9 +349,7 @@ pub fn create_pool(
 
             let local = LocalSet::new();
             rt.block_on(local.run_until(async {
-                if let Err(e) =
-                    run_isolate_with_config(scripts, route_table, request_rx, reload_rx, kv).await
-                {
+                if let Err(e) = run_isolate_dynamic(request_rx, kv, sdb).await {
                     eprintln!("Runtime error: {}", e);
                 }
             }));
@@ -451,17 +359,15 @@ pub fn create_pool(
             request_tx,
             thread_handle: Arc::new(Mutex::new(Some(join_handle))),
         });
-        reload_txs.push(reload_tx);
     }
 
     Ok(RuntimePool {
         handles,
-        reload_txs,
         next: AtomicUsize::new(0),
     })
 }
 
-/// Internal: run the JS isolate with the given request receiver.
+/// Internal: run the JS isolate in single-file mode.
 async fn run_isolate(
     user_script: String,
     request_rx: mpsc::Receiver<DispatchedRequest>,
@@ -469,7 +375,7 @@ async fn run_isolate(
     let extensions = build_extensions();
 
     let mut runtime = JsRuntime::new(RuntimeOptions {
-        module_loader: Some(Rc::new(JservModuleLoader)),
+        module_loader: Some(Rc::new(JservModuleLoader { system_db: None })),
         extensions,
         ..Default::default()
     });
@@ -503,18 +409,20 @@ async fn run_isolate(
     Ok(())
 }
 
-/// Internal: run the JS isolate with config-based routing.
-async fn run_isolate_with_config(
-    scripts: Vec<(String, String)>,
-    route_table: RouteTable,
+/// Internal: run the JS isolate in dynamic (DB-backed) mode.
+/// No user scripts are pre-loaded; runner.js uses import() to load them
+/// on demand via JservModuleLoader which reads from SystemDb.
+async fn run_isolate_dynamic(
     request_rx: mpsc::Receiver<DispatchedRequest>,
-    mut reload_rx: mpsc::Receiver<ReloadCommand>,
     kv_manager: ops::kv::KvManager,
+    system_db: Arc<SystemDb>,
 ) -> Result<(), AnyError> {
     let extensions = build_extensions();
 
     let mut runtime = JsRuntime::new(RuntimeOptions {
-        module_loader: Some(Rc::new(JservModuleLoader)),
+        module_loader: Some(Rc::new(JservModuleLoader {
+            system_db: Some(system_db.clone()),
+        })),
         extensions,
         ..Default::default()
     });
@@ -524,15 +432,10 @@ async fn run_isolate_with_config(
         .op_state()
         .borrow_mut()
         .put(RequestReceiver(request_rx));
-    runtime.op_state().borrow_mut().put(route_table);
     runtime.op_state().borrow_mut().put(kv_manager);
+    runtime.op_state().borrow_mut().put(system_db);
 
-    // Load all site scripts as side modules
-    for (module_url, code) in scripts {
-        load_side_module(&mut runtime, &module_url, code).await?;
-    }
-
-    // Load runner.js + run event loop
+    // Load runner.js — no user scripts pre-loaded
     let main_script = ascii_str_include!("../../js/runner.js");
     let modurl = Url::parse("jserv:/main.js")?;
     let mod_id = runtime
@@ -540,27 +443,7 @@ async fn run_isolate_with_config(
         .await?;
 
     let _eval_future = runtime.mod_evaluate(mod_id);
-
-    // Event loop with hot-reload support.
-    // tokio::select! drops the losing future — for run_event_loop that just
-    // stops polling; pending ops stay in JsRuntime and resume on next call.
-    loop {
-        tokio::select! {
-            biased;
-            Some(reload) = reload_rx.recv() => {
-                for (url, code) in reload.scripts {
-                    load_side_module(&mut runtime, &url, code).await?;
-                }
-                let _ = runtime.op_state().borrow_mut().try_take::<RouteTable>();
-                runtime.op_state().borrow_mut().put(reload.route_table);
-                eprintln!("Config reloaded ({} scripts)", reload.script_count);
-            }
-            result = runtime.run_event_loop(Default::default()) => {
-                result?;
-                break;
-            }
-        }
-    }
+    runtime.run_event_loop(Default::default()).await?;
 
     Ok(())
 }

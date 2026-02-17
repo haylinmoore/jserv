@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use deno_core::v8;
@@ -9,9 +11,15 @@ use serde::Deserialize;
 use types;
 
 use crate::streaming::{
-    BodyStreamResource, RequestBodyResource, RequestReceiver, RequestResource, RouteTable,
-    StreamingResponse,
+    BodyStreamResource, RequestBodyResource, RequestReceiver, RequestResource, StreamingResponse,
 };
+use crate::system_db::SystemDb;
+
+pub fn hash_content(content: &str) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
+}
 
 #[op2]
 #[smi]
@@ -95,23 +103,28 @@ pub fn op_match_route(
     #[string] host: &str,
     #[string] path: &str,
 ) -> Option<String> {
-    if !state.has::<RouteTable>() {
+    if !state.has::<Arc<SystemDb>>() {
+        // Single-file mode
         return Some("jserv:/user.js".to_string());
     }
-    let table = state.borrow::<RouteTable>();
+    let system_db = state.borrow::<Arc<SystemDb>>();
+    let routes = system_db.get_routes().ok()?;
     let hostname = host.split(':').next().unwrap_or(host);
-    for entry in &table.0 {
-        if let Some(ref h) = entry.host {
+    for route in &routes {
+        if let Some(ref h) = route.host {
             if h != hostname {
                 continue;
             }
         }
-        if let Some(ref p) = entry.path {
+        if let Some(ref p) = route.path {
             if !path.starts_with(p.as_str()) {
                 continue;
             }
         }
-        return Some(entry.module_url.clone());
+        if let Ok(Some(source)) = system_db.get_script(&route.script) {
+            let hash = hash_content(&source);
+            return Some(format!("jserv:/script/{}/{}", route.script, hash));
+        }
     }
     None
 }

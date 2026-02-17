@@ -1,17 +1,9 @@
-use std::collections::HashMap;
-use std::io::Write;
+use std::sync::Arc;
 
 use types::Request;
 
-fn write_script(dir: &std::path::Path, name: &str, content: &str) -> String {
-    let path = dir.join(name);
-    let mut f = std::fs::File::create(&path).unwrap();
-    f.write_all(content.as_bytes()).unwrap();
-    path.to_string_lossy().into()
-}
-
-async fn dispatch_and_body(handle: &runtime::RuntimeHandle, req: Request) -> (u32, String) {
-    let streaming = handle.dispatch(req).await.unwrap();
+async fn dispatch_and_body(pool: &runtime::RuntimePool, req: Request) -> (u32, String) {
+    let streaming = pool.dispatch(req).await.unwrap();
     let status = streaming.head.status;
     let mut body = Vec::new();
     let mut body_rx = streaming.body;
@@ -25,11 +17,15 @@ async fn dispatch_and_body(handle: &runtime::RuntimeHandle, req: Request) -> (u3
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kv_operations() {
     let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
 
-    let script_path = write_script(
-        dir.path(),
-        "app.js",
-        r#"
+    let system_db =
+        Arc::new(ops::system_db::SystemDb::open(&data_dir.join("_system.redb")).unwrap());
+
+    system_db
+        .set_script(
+            "app",
+            r#"
 export function serve(request) {
     const url = new URL(request.url);
     const db = kv("test");
@@ -97,20 +93,19 @@ export function serve(request) {
     return new Response("unknown action", { status: 404 });
 }
 "#,
-    );
+        )
+        .unwrap();
 
-    let db_path = dir.path().join("test.redb").to_string_lossy().into_owned();
+    system_db
+        .set_routes(&[ops::system_db::RouteEntry {
+            host: None,
+            path: None,
+            script: "app".into(),
+        }])
+        .unwrap();
 
-    let routes = vec![runtime::RouteConfig {
-        host: None,
-        path: None,
-        script_path,
-    }];
-
-    let mut namespaces = HashMap::new();
-    namespaces.insert("test".to_string(), db_path);
-
-    let (handle, _reload_tx) = runtime::create_with_config(routes, namespaces, 32).unwrap();
+    let kv_manager = ops::kv::KvManager::new(data_dir).unwrap();
+    let pool = runtime::create_pool(kv_manager, system_db, 32, 1).unwrap();
 
     let req = |path: &str| Request {
         host: "localhost".into(),
@@ -120,35 +115,35 @@ export function serve(request) {
 
     // 1. Setup: populate the KV store
     {
-        let (status, body) = dispatch_and_body(&handle, req("/setup")).await;
+        let (status, body) = dispatch_and_body(&pool, req("/setup")).await;
         assert_eq!(status, 200);
         assert_eq!(body, "ok");
     }
 
     // 2. Get string value
     {
-        let (status, body) = dispatch_and_body(&handle, req("/get-string")).await;
+        let (status, body) = dispatch_and_body(&pool, req("/get-string")).await;
         assert_eq!(status, 200);
         assert_eq!(body, r#""Alice""#);
     }
 
     // 3. Get number value
     {
-        let (status, body) = dispatch_and_body(&handle, req("/get-number")).await;
+        let (status, body) = dispatch_and_body(&pool, req("/get-number")).await;
         assert_eq!(status, 200);
         assert_eq!(body, "30");
     }
 
     // 4. Get missing key returns null
     {
-        let (status, body) = dispatch_and_body(&handle, req("/get-missing")).await;
+        let (status, body) = dispatch_and_body(&pool, req("/get-missing")).await;
         assert_eq!(status, 200);
         assert_eq!(body, "null");
     }
 
     // 5. List with prefix "user" — returns keys starting with "user."
     {
-        let (status, body) = dispatch_and_body(&handle, req("/list-prefix")).await;
+        let (status, body) = dispatch_and_body(&pool, req("/list-prefix")).await;
         assert_eq!(status, 200);
         let keys: Vec<String> = serde_json::from_str(&body).unwrap();
         assert_eq!(keys.len(), 3);
@@ -159,7 +154,7 @@ export function serve(request) {
 
     // 6. List with nested prefix "user.alice" — returns keys starting with "user.alice."
     {
-        let (status, body) = dispatch_and_body(&handle, req("/list-nested-prefix")).await;
+        let (status, body) = dispatch_and_body(&pool, req("/list-nested-prefix")).await;
         assert_eq!(status, 200);
         let keys: Vec<String> = serde_json::from_str(&body).unwrap();
         assert_eq!(keys, vec!["user.alice.age"]);
@@ -167,7 +162,7 @@ export function serve(request) {
 
     // 7. List all keys (empty prefix)
     {
-        let (status, body) = dispatch_and_body(&handle, req("/list-all")).await;
+        let (status, body) = dispatch_and_body(&pool, req("/list-all")).await;
         assert_eq!(status, 200);
         let keys: Vec<String> = serde_json::from_str(&body).unwrap();
         assert_eq!(keys.len(), 4);
@@ -179,21 +174,21 @@ export function serve(request) {
 
     // 8. Delete existing key returns true
     {
-        let (status, body) = dispatch_and_body(&handle, req("/delete-exists")).await;
+        let (status, body) = dispatch_and_body(&pool, req("/delete-exists")).await;
         assert_eq!(status, 200);
         assert_eq!(body, "true");
     }
 
     // 9. Delete missing key returns false
     {
-        let (status, body) = dispatch_and_body(&handle, req("/delete-missing")).await;
+        let (status, body) = dispatch_and_body(&pool, req("/delete-missing")).await;
         assert_eq!(status, 200);
         assert_eq!(body, "false");
     }
 
     // 10. List after delete — "user.bob" should be gone
     {
-        let (status, body) = dispatch_and_body(&handle, req("/list-after-delete")).await;
+        let (status, body) = dispatch_and_body(&pool, req("/list-after-delete")).await;
         assert_eq!(status, 200);
         let keys: Vec<String> = serde_json::from_str(&body).unwrap();
         assert_eq!(keys.len(), 2);
@@ -204,10 +199,10 @@ export function serve(request) {
 
     // 11. Overwrite value and read back
     {
-        let (status, body) = dispatch_and_body(&handle, req("/overwrite")).await;
+        let (status, body) = dispatch_and_body(&pool, req("/overwrite")).await;
         assert_eq!(status, 200);
         assert_eq!(body, r#""Alice Updated""#);
     }
 
-    handle.join();
+    pool.join();
 }

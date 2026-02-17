@@ -1,11 +1,8 @@
-use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::env;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -14,31 +11,45 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::Response;
 use hyper_util::rt::TokioIo;
-use serde::Deserialize;
+use ops::kv::KvManager;
+use ops::system_db::SystemDb;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{self, handshake::derive_accept_key, protocol::Role};
+
+mod admin;
 mod hypertranslate;
 
-#[derive(Deserialize)]
-struct Config {
-    listen: Option<String>,
-    #[serde(default)]
-    namespaces: HashMap<String, String>,
-    routes: Vec<ConfigRoute>,
+struct AdminConfig {
+    system_db: Arc<SystemDb>,
+    kv_manager: KvManager,
+    token: Arc<String>,
+    host: Arc<String>,
 }
 
-#[derive(Deserialize)]
-struct ConfigRoute {
-    host: Option<String>,
-    path: Option<String>,
-    script: String,
+fn request_hostname(req: &hyper::Request<hyper::body::Incoming>) -> &str {
+    let host = req
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    // Strip port
+    host.split(':').next().unwrap_or(host)
 }
 
 async fn handle_request(
     req: hyper::Request<hyper::body::Incoming>,
     pool: Arc<runtime::RuntimePool>,
+    admin: Option<Arc<AdminConfig>>,
 ) -> Result<Response<hypertranslate::StreamingBody>, Infallible> {
+    // Admin intercept: match on hostname
+    if let Some(ref admin) = admin {
+        if request_hostname(&req) == admin.host.as_str() {
+            return admin::handle_admin(req, &admin.system_db, &admin.kv_manager, &admin.token)
+                .await;
+        }
+    }
+
     // WebSocket upgrade detection
     let is_ws = req
         .headers()
@@ -199,172 +210,152 @@ async fn handle_websocket_upgrade(
     Ok(resp)
 }
 
-/// Hash the config file and all referenced scripts into a single u64.
-fn hash_config_and_scripts(config_path: &str) -> Option<(u64, Config)> {
-    let config_str = fs::read_to_string(config_path).ok()?;
-    let config: Config = toml::from_str(&config_str).ok()?;
-
-    let config_dir = Path::new(config_path).parent().unwrap_or(Path::new("."));
-    let mut hasher = DefaultHasher::new();
-    config_str.hash(&mut hasher);
-
-    for route in &config.routes {
-        let script_path = config_dir.join(&route.script);
-        let code = fs::read_to_string(&script_path).ok()?;
-        code.hash(&mut hasher);
-    }
-
-    Some((hasher.finish(), config))
-}
-
-/// Poll config + scripts every 15s and send ReloadCommand on change.
-async fn watch_config(config_path: String, pool: Arc<runtime::RuntimePool>) {
-    let mut last_hash = hash_config_and_scripts(&config_path).map(|(h, _)| h);
-
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-
-        let Some((new_hash, config)) = hash_config_and_scripts(&config_path) else {
-            eprintln!("Warning: failed to read config for reload check");
-            continue;
-        };
-
-        if Some(new_hash) == last_hash {
-            continue;
-        }
-        last_hash = Some(new_hash);
-
-        eprintln!("Config changed, reloading...");
-
-        let config_dir = Path::new(&config_path).parent().unwrap_or(Path::new("."));
-        let routes: Vec<runtime::RouteConfig> = config
-            .routes
-            .into_iter()
-            .map(|r| runtime::RouteConfig {
-                host: r.host,
-                path: r.path,
-                script_path: config_dir.join(&r.script).to_string_lossy().into(),
-            })
-            .collect();
-
-        match runtime::build_reload(routes) {
-            Ok(reload) => {
-                if let Err(e) = pool.send_reload(reload).await {
-                    eprintln!("Reload failed: {}, stopping watcher", e);
-                    return;
-                }
-            }
-            Err(e) => {
-                eprintln!("Failed to build reload: {}", e);
-            }
-        }
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<String> = env::args().collect();
 
-    // Parse --workers N flag
+    // Parse flags
     let mut workers: usize = 1;
+    let mut listen_addr = String::from("127.0.0.1:3000");
+    let mut admin_token: Option<String> = None;
+    let mut admin_host = String::from("admin.localhost");
+    let mut db_path: Option<PathBuf> = None;
     let mut positional = Vec::new();
     let mut i = 1;
+
     while i < args.len() {
-        if args[i] == "--workers" {
-            i += 1;
-            if i >= args.len() {
-                eprintln!("--workers requires a number");
-                std::process::exit(1);
+        match args[i].as_str() {
+            "--workers" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--workers requires a number");
+                    std::process::exit(1);
+                }
+                workers = args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("--workers must be a positive integer");
+                    std::process::exit(1);
+                });
+                if workers == 0 {
+                    eprintln!("--workers must be at least 1");
+                    std::process::exit(1);
+                }
             }
-            workers = args[i].parse().unwrap_or_else(|_| {
-                eprintln!("--workers must be a positive integer");
-                std::process::exit(1);
-            });
-            if workers == 0 {
-                eprintln!("--workers must be at least 1");
-                std::process::exit(1);
+            "--listen" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--listen requires an address");
+                    std::process::exit(1);
+                }
+                listen_addr = args[i].clone();
             }
-        } else {
-            positional.push(args[i].clone());
+            "--admin-token" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--admin-token requires a value");
+                    std::process::exit(1);
+                }
+                admin_token = Some(args[i].clone());
+            }
+            "--admin-host" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--admin-host requires a hostname");
+                    std::process::exit(1);
+                }
+                admin_host = args[i].clone();
+            }
+            "--db" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--db requires a directory path");
+                    std::process::exit(1);
+                }
+                db_path = Some(PathBuf::from(&args[i]));
+            }
+            _ => {
+                positional.push(args[i].clone());
+            }
         }
         i += 1;
     }
 
-    if positional.is_empty() {
-        eprintln!("Usage: <program> [--workers N] <path-to-js-or-toml>");
-        std::process::exit(1);
-    }
-
-    let file_path = &positional[0];
-
-    let (pool, listen_addr) = if file_path.ends_with(".toml") {
-        let config_str = fs::read_to_string(file_path).unwrap_or_else(|e| {
-            eprintln!("Error reading config {}: {}", file_path, e);
+    // Determine mode
+    let (pool, admin): (Arc<runtime::RuntimePool>, Option<Arc<AdminConfig>>) = if let Some(
+        data_dir,
+    ) = db_path
+    {
+        // Dynamic mode: --db <dir>
+        let token = admin_token.unwrap_or_else(|| {
+            eprintln!("--admin-token is required in --db mode");
             std::process::exit(1);
         });
-        let config: Config = toml::from_str(&config_str).unwrap_or_else(|e| {
-            eprintln!("Error parsing config {}: {}", file_path, e);
-            std::process::exit(1);
-        });
-        let listen = config.listen.unwrap_or_else(|| "127.0.0.1:3000".into());
 
-        // Resolve script paths relative to config file directory
-        let config_dir = Path::new(file_path).parent().unwrap_or(Path::new("."));
-
-        let namespaces: HashMap<String, String> = config
-            .namespaces
-            .into_iter()
-            .map(|(name, path)| (name, config_dir.join(&path).to_string_lossy().into()))
-            .collect();
-
-        let routes: Vec<runtime::RouteConfig> = config
-            .routes
-            .into_iter()
-            .map(|r| runtime::RouteConfig {
-                host: r.host,
-                path: r.path,
-                script_path: config_dir.join(&r.script).to_string_lossy().into(),
-            })
-            .collect();
-
-        let pool = Arc::new(
-            runtime::create_pool(routes, namespaces, 64, workers).unwrap_or_else(|e| {
-                eprintln!("Error creating runtime pool: {}", e);
+        let system_db = Arc::new(
+            SystemDb::open(&data_dir.join("_system.redb")).unwrap_or_else(|e| {
+                eprintln!("Error opening system database: {}", e);
                 std::process::exit(1);
             }),
         );
 
-        // Spawn file watcher for hot-reload
-        let config_path = file_path.to_string();
-        let watcher_pool = Arc::clone(&pool);
-        tokio::spawn(async move {
-            watch_config(config_path, watcher_pool).await;
+        let kv_manager = KvManager::new(data_dir).unwrap_or_else(|e| {
+            eprintln!("Error creating KV manager: {}", e);
+            std::process::exit(1);
         });
 
-        (pool, listen)
-    } else {
+        let pool = Arc::new(
+            runtime::create_pool(kv_manager.clone(), system_db.clone(), 64, workers)
+                .unwrap_or_else(|e| {
+                    eprintln!("Error creating runtime pool: {}", e);
+                    std::process::exit(1);
+                }),
+        );
+
+        let admin = Arc::new(AdminConfig {
+            system_db,
+            kv_manager,
+            token: Arc::new(token),
+            host: Arc::new(admin_host.clone()),
+        });
+
+        (pool, Some(admin))
+    } else if !positional.is_empty() {
+        // Single-file mode: jserv <script.js>
+        let file_path = &positional[0];
+
         if workers > 1 {
-            eprintln!("--workers is only supported with .toml config files");
+            eprintln!("--workers is only supported with --db mode");
             std::process::exit(1);
         }
+
         let script = fs::read_to_string(file_path).unwrap_or_else(|e| {
             eprintln!("Error reading file {}: {}", file_path, e);
             std::process::exit(1);
         });
+
         let handle = runtime::create(script, 64).unwrap_or_else(|e| {
             eprintln!("Error creating runtime: {}", e);
             std::process::exit(1);
         });
-        (
-            Arc::new(runtime::RuntimePool::from_handle(handle)),
-            "127.0.0.1:3000".into(),
-        )
+
+        (Arc::new(runtime::RuntimePool::from_handle(handle)), None)
+    } else {
+        eprintln!("Usage: jserv <script.js>");
+        eprintln!("       jserv --db <dir> --admin-token <token> [--listen addr] [--workers N] [--admin-host host]");
+        std::process::exit(1);
     };
 
     let addr: SocketAddr = listen_addr.parse()?;
 
     let listener = TcpListener::bind(addr).await?;
-    if pool.len() > 1 {
+    if let Some(ref admin) = admin {
+        println!(
+            "Listening on http://{} ({} workers, admin at http://{}:{})",
+            addr,
+            pool.len(),
+            admin.host,
+            addr.port()
+        );
+    } else if pool.len() > 1 {
         println!("Listening on http://{} ({} workers)", addr, pool.len());
     } else {
         println!("Listening on http://{}", addr);
@@ -379,6 +370,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         };
         let pool = Arc::clone(&pool);
+        let admin = admin.clone();
 
         let io = TokioIo::new(stream);
 
@@ -386,7 +378,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             if let Err(err) = http1::Builder::new()
                 .serve_connection(
                     io,
-                    service_fn(move |req| handle_request(req, Arc::clone(&pool))),
+                    service_fn(move |req| handle_request(req, Arc::clone(&pool), admin.clone())),
                 )
                 .with_upgrades()
                 .await

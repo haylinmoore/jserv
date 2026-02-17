@@ -24,47 +24,43 @@ export function serve(request) {
 }
 ```
 
-#### Config-based routing
+#### Dynamic mode (database-backed)
 
 ```bash
-cargo run -p jserv -- js/examples/config.toml
+cargo run -p jserv -- --db ./data --admin-token secret --listen 127.0.0.1:3000 --workers 4
 ```
 
-A TOML config maps hosts/paths to scripts and declares KV namespaces:
-
-```toml
-listen = "127.0.0.1:3000"
-
-[namespaces]
-count = "./data/count.redb"
-
-[[routes]]
-host = "hello.localhost"
-script = "hello.js"
-
-[[routes]]
-script = "hello.js"  # fallback
-```
-
-Config and scripts are hot-reloaded automatically (polled every 15s).
-
-#### Multi-worker mode
-
-Spin up N V8 isolates with round-robin request dispatch:
+Scripts and routes are stored in a redb database. Manage them via the admin API or the built-in admin UI on the admin host (default `admin.localhost`).
 
 ```bash
-cargo run -p jserv -- --workers 4 js/examples/config.toml
+# Upload a script
+curl -X PUT -H "Authorization: Bearer secret" --data-binary @hello.js \
+  http://admin.localhost:3000/api/scripts/hello
+
+# Set routes
+curl -X PUT -H "Authorization: Bearer secret" -H "Content-Type: application/json" \
+  -d '[{"host":"hello.localhost","script":"hello"},{"script":"hello"}]' \
+  http://admin.localhost:3000/api/routes
 ```
 
-KV databases and broadcast watchers are shared across all isolates, so a write in one isolate notifies watchers in another.
+Updated scripts are picked up on the next request automatically (no reload needed).
+
+#### Development
+
+```bash
+./dev.sh
+```
+
+Starts the server in dynamic mode, uploads all example scripts, and configures routes.
 
 ### Features
 
 - **`fetch()`** - outbound HTTP via deno_fetch
 - **`crypto`** - Web Crypto API via deno_crypto
 - **WebSockets** - bidirectional streaming over upgrade
-- **KV storage** - `kv(namespace)` returns `{ get, set, delete, list }` backed by redb, with real-time `kv(ns).watch(prefix)` for live updates
-- **Image** - image processing ops via deno_image
+- **KV storage** - `kv(namespace)` returns `{ get, set, delete, list }` backed by redb, with real-time `kv(ns).watch(prefix)` for live updates. Namespaces auto-create on first use.
+- **Admin API** - REST API at `/api/` on the admin host for managing scripts, routes, and KV data
+- **Admin UI** - built-in web UI on the admin host (default `admin.localhost`) with script editor, route table, and KV browser
 
 ### Project Structure
 
@@ -72,7 +68,7 @@ KV databases and broadcast watchers are shared across all isolates, so a write i
 bin/http/     HTTP server binary
 bin/cli/      CLI runner (single-request)
 pkg/runtime/  V8 isolate lifecycle, RuntimePool
-pkg/ops/      Custom ops (KV, streaming, bootstrap, image)
+pkg/ops/      Custom ops (KV, streaming, bootstrap, image, system_db)
 pkg/types/    Shared request/response types
 js/           Runner JS + examples
 ```
