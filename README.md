@@ -1,4 +1,4 @@
-## ttoef2
+## jserv
 
 A lightweight JavaScript HTTP runtime powered by V8 (via deno_core). Runs `serve()` handlers with support for multi-host routing, KV storage, WebSockets, and multi-isolate worker pools.
 
@@ -13,7 +13,7 @@ nix-shell --run "cargo build"
 #### Single script
 
 ```bash
-cargo run -p ttoef-http -- js/examples/hello.js
+cargo run -p jserv -- js/examples/hello.js
 ```
 
 ```js
@@ -27,7 +27,7 @@ export function serve(request) {
 #### Config-based routing
 
 ```bash
-cargo run -p ttoef-http -- js/examples/config.toml
+cargo run -p jserv -- js/examples/config.toml
 ```
 
 A TOML config maps hosts/paths to scripts and declares KV namespaces:
@@ -53,18 +53,18 @@ Config and scripts are hot-reloaded automatically (polled every 15s).
 Spin up N V8 isolates with round-robin request dispatch:
 
 ```bash
-cargo run -p ttoef-http -- --workers 4 js/examples/config.toml
+cargo run -p jserv -- --workers 4 js/examples/config.toml
 ```
 
 KV databases and broadcast watchers are shared across all isolates, so a write in one isolate notifies watchers in another.
 
 ### Features
 
-- **`fetch()`** &mdash; outbound HTTP via deno_fetch
-- **`crypto`** &mdash; Web Crypto API via deno_crypto
-- **WebSockets** &mdash; bidirectional streaming over upgrade
-- **KV storage** &mdash; `kv(namespace)` returns `{ get, set, delete, list }` backed by redb, with real-time `kv(ns).watch(prefix)` for live updates
-- **Image** &mdash; image processing ops via deno_image
+- **`fetch()`** - outbound HTTP via deno_fetch
+- **`crypto`** - Web Crypto API via deno_crypto
+- **WebSockets** - bidirectional streaming over upgrade
+- **KV storage** - `kv(namespace)` returns `{ get, set, delete, list }` backed by redb, with real-time `kv(ns).watch(prefix)` for live updates
+- **Image** - image processing ops via deno_image
 
 ### Project Structure
 

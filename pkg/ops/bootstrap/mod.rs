@@ -96,7 +96,7 @@ pub fn op_match_route(
     #[string] path: &str,
 ) -> Option<String> {
     if !state.has::<RouteTable>() {
-        return Some("ttoef:/user.js".to_string());
+        return Some("jserv:/user.js".to_string());
     }
     let table = state.borrow::<RouteTable>();
     let hostname = host.split(':').next().unwrap_or(host);

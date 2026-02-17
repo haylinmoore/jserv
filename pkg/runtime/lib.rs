@@ -130,20 +130,20 @@ impl deno_permissions::PermissionDescriptorParser for AllowAllPermissionDescript
     }
 }
 
-/// Minimal module loader that resolves `ttoef:` URLs for dynamic `import()`.
+/// Minimal module loader that resolves `jserv:` URLs for dynamic `import()`.
 /// All modules are pre-loaded into V8's module map at startup via
 /// `load_side_es_module_from_code()`, so `load()` should never be called
 /// for modules that exist.
-struct TtoefModuleLoader;
+struct JservModuleLoader;
 
-impl ModuleLoader for TtoefModuleLoader {
+impl ModuleLoader for JservModuleLoader {
     fn resolve(
         &self,
         specifier: &str,
         _referrer: &str,
         _kind: deno_core::ResolutionKind,
     ) -> Result<deno_core::ModuleSpecifier, deno_error::JsErrorBox> {
-        if specifier.starts_with("ttoef:") {
+        if specifier.starts_with("jserv:") {
             Ok(
                 Url::parse(specifier)
                     .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?,
@@ -290,7 +290,7 @@ pub fn build_reload(routes: Vec<RouteConfig>) -> Result<ReloadCommand, AnyError>
         if !script_map.contains_key(&route.script_path) {
             let code = std::fs::read_to_string(&route.script_path)
                 .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", route.script_path, e))?;
-            let module_url = format!("ttoef:/site/{}", hash_content(&code));
+            let module_url = format!("jserv:/site/{}", hash_content(&code));
             unique_scripts.push((module_url.clone(), code));
             script_map.insert(route.script_path.clone(), module_url);
         }
@@ -469,7 +469,7 @@ async fn run_isolate(
     let extensions = build_extensions();
 
     let mut runtime = JsRuntime::new(RuntimeOptions {
-        module_loader: Some(Rc::new(TtoefModuleLoader)),
+        module_loader: Some(Rc::new(JservModuleLoader)),
         extensions,
         ..Default::default()
     });
@@ -481,13 +481,13 @@ async fn run_isolate(
         .put(RequestReceiver(request_rx));
 
     // Load the user module (defines serve(), no TLA with custom async ops)
-    load_side_module(&mut runtime, "ttoef:/user.js", user_script).await?;
+    load_side_module(&mut runtime, "jserv:/user.js", user_script).await?;
 
     // Load the main runner module. It has top-level await that uses our custom
     // async ops (op_send_body_chunk), so we must start evaluation and then drive
     // the event loop separately -- mod_evaluate alone won't resolve custom async ops.
     let main_script = ascii_str_include!("../../js/runner.js");
-    let modurl = Url::parse("ttoef:/main.js")?;
+    let modurl = Url::parse("jserv:/main.js")?;
     let mod_id = runtime
         .load_side_es_module_from_code(&modurl, main_script.to_string())
         .await?;
@@ -514,7 +514,7 @@ async fn run_isolate_with_config(
     let extensions = build_extensions();
 
     let mut runtime = JsRuntime::new(RuntimeOptions {
-        module_loader: Some(Rc::new(TtoefModuleLoader)),
+        module_loader: Some(Rc::new(JservModuleLoader)),
         extensions,
         ..Default::default()
     });
@@ -534,7 +534,7 @@ async fn run_isolate_with_config(
 
     // Load runner.js + run event loop
     let main_script = ascii_str_include!("../../js/runner.js");
-    let modurl = Url::parse("ttoef:/main.js")?;
+    let modurl = Url::parse("jserv:/main.js")?;
     let mod_id = runtime
         .load_side_es_module_from_code(&modurl, main_script.to_string())
         .await?;
